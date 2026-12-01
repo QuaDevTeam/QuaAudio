@@ -1,0 +1,56 @@
+{
+  "name": "@quajs/quaaudio",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cleanroom spectral lossless & perceptual spatial VBR audio codec with solid bank bundling for QuaEngine",
+  "license": "Apache-2.0",
+  "author": "QuaDevTeam",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/QuaDevTeam/QuaAudio.git"
+  },
+  "packageManager": "pnpm@12.3.4",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "dist",
+    "NOTICE",
+    "CLEANROOM.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./web-audio": {
+      "types": "./dist/web-audio.d.ts",
+      "import": "./dist/web-audio.js"
+    },
+    "./assets": {
+      "types": "./dist/assets.d.ts",
+      "import": "./dist/assets.js"
+    },
+    "./quack": {
+      "types": "./dist/quack.d.ts",
+      "import": "./dist/quack.js"
+    },
+    "./header": {
+      "types": "./dist/header.d.ts",
+      "import": "./dist/header.js"
+    }
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm run build && vitest run",
+    "bench": "node bench/codec-benchmark.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^25.6.2",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.8"
+  }
+}
