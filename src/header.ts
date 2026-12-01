@@ -54,8 +54,79 @@ export interface QuaAudioPointerInfo {
   durationSeconds: number
 }
 
-const utf8Encoder = new TextEncoder()
-const utf8Decoder = new TextDecoder()
+let cachedUtf8Encoder: TextEncoder | undefined
+let cachedUtf8Decoder: TextDecoder | undefined
+
+function encodeUtf8(text: string): Uint8Array {
+  if (typeof globalThis.TextEncoder === 'function') {
+    cachedUtf8Encoder ??= new globalThis.TextEncoder()
+    return cachedUtf8Encoder.encode(text)
+  }
+  const bytes: number[] = []
+  for (let i = 0; i < text.length; i++) {
+    let code = text.charCodeAt(i)
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        code = ((code - 0xD800) << 10) + (next - 0xDC00) + 0x10000
+        i++
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code)
+    }
+    else if (code < 0x800) {
+      bytes.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F))
+    }
+    else if (code < 0x10000) {
+      bytes.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F))
+    }
+    else {
+      bytes.push(
+        0xF0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3F),
+        0x80 | ((code >> 6) & 0x3F),
+        0x80 | (code & 0x3F),
+      )
+    }
+  }
+  return new Uint8Array(bytes)
+}
+
+function decodeUtf8(bytes: Uint8Array): string {
+  if (typeof globalThis.TextDecoder === 'function') {
+    cachedUtf8Decoder ??= new globalThis.TextDecoder()
+    return cachedUtf8Decoder.decode(bytes)
+  }
+  let out = ''
+  for (let i = 0; i < bytes.length;) {
+    const b0 = bytes[i++]
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0)
+    }
+    else if ((b0 & 0xE0) === 0xC0 && i < bytes.length) {
+      const b1 = bytes[i++]
+      out += String.fromCharCode(((b0 & 0x1F) << 6) | (b1 & 0x3F))
+    }
+    else if ((b0 & 0xF0) === 0xE0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++]
+      const b2 = bytes[i++]
+      out += String.fromCharCode(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+    }
+    else if ((b0 & 0xF8) === 0xF0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++]
+      const b2 = bytes[i++]
+      const b3 = bytes[i++]
+      let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      cp -= 0x10000
+      out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
+    }
+    else {
+      out += '\uFFFD'
+    }
+  }
+  return out
+}
 
 export function precisionToCode(p: QuaAudioSamplePrecision = 'int16'): number {
   switch (p) {
@@ -170,8 +241,8 @@ export function parseQuaAudioPointer(bytes: Uint8Array): QuaAudioPointerInfo {
   if (bytes.byteLength < 24 + bankLen + keyLen) {
     throw new Error('Truncated QAAR pointer payload')
   }
-  const bankPath = utf8Decoder.decode(bytes.subarray(24, 24 + bankLen))
-  const trackKey = utf8Decoder.decode(bytes.subarray(24 + bankLen, 24 + bankLen + keyLen))
+  const bankPath = decodeUtf8(bytes.subarray(24, 24 + bankLen))
+  const trackKey = decodeUtf8(bytes.subarray(24 + bankLen, 24 + bankLen + keyLen))
   return {
     bankPath,
     trackKey,
@@ -187,8 +258,8 @@ export function parseQuaAudioPointer(bytes: Uint8Array): QuaAudioPointerInfo {
  * Create a deterministic `QAAR` pointer stub referencing `(bankPath, trackKey)`.
  */
 export function createQuaAudioPointer(info: Omit<QuaAudioPointerInfo, 'durationSeconds'>): Uint8Array {
-  const bankBytes = utf8Encoder.encode(info.bankPath)
-  const keyBytes = utf8Encoder.encode(info.trackKey)
+  const bankBytes = encodeUtf8(info.bankPath)
+  const keyBytes = encodeUtf8(info.trackKey)
   const out = new Uint8Array(24 + bankBytes.byteLength + keyBytes.byteLength)
   const view = new DataView(out.buffer)
   out[0] = 0x51 // Q
