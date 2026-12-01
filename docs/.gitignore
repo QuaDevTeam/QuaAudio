@@ -1,0 +1,7 @@
+.svelte-kit/
+.generated/
+build/
+.wrangler/
+static/_svedocs/
+.dev.vars*
+.env*
