@@ -16,8 +16,6 @@
   --teal: #176678;
   --mist: #dff1f5;
   --sand: #f6ead9;
-  --sand-line: #d6be9c;
-  --art-paper: #eaf4f7;
   --art-line: #c7dce3;
   --code-bg: #f3f9fb;
   --target-size: 24px;
@@ -34,8 +32,6 @@
   --teal: #74d2e5;
   --mist: #1d3c47;
   --sand: #352d25;
-  --sand-line: #62523f;
-  --art-paper: #27343e;
   --art-line: #394b58;
   --code-bg: #1a252d;
 }
@@ -49,8 +45,6 @@
     --teal: #74d2e5;
     --mist: #1d3c47;
     --sand: #352d25;
-    --sand-line: #62523f;
-    --art-paper: #27343e;
     --art-line: #394b58;
     --code-bg: #1a252d;
   }
@@ -72,9 +66,16 @@ h1, h2, h3 { text-wrap: balance; }
   color: var(--ink); font-family: var(--font-sans);
   padding-top: .875rem;
   padding-inline: clamp(1rem, 3%, 2rem);
-  background: radial-gradient(ellipse 48rem 30rem at 88% 12%, color-mix(in srgb, var(--mist) 55%, transparent), transparent), var(--paper);
+  background:
+    radial-gradient(ellipse 52rem 30rem at 78% 6rem, var(--mist), transparent),
+    radial-gradient(ellipse 38rem 24rem at 96% 24rem, var(--sand), transparent),
+    var(--paper);
 }
-.sd-root[data-surface='reading'] { background: var(--paper); }
+.sd-root[data-surface='reading'] {
+  background: radial-gradient(ellipse 58rem 22rem at 85% -6rem, var(--mist), transparent), var(--paper);
+}
+/* svedocs adds a second, animated grid at the foot of reading pages. */
+.sd-root[data-surface='reading']::after { content: none; }
 .sd-root > * { --sd-accent: var(--teal); }
 .sd-topbar, .landing, .sd-doc-shell, .site-footer {
   max-inline-size: 76rem;
@@ -215,19 +216,16 @@ h1, h2, h3 { text-wrap: balance; }
 .secondary-action { background: var(--surface); color: var(--ink); }
 .actions a:hover { box-shadow: 0 3px 0 var(--line); }
 
-.artboard { position: relative; isolation: isolate; display: grid; place-items: center; aspect-ratio: 1.16; }
-.fold {
-  position: absolute; width: 77%; aspect-ratio: 1; border-radius: 1.4rem;
-  border: 1px solid; pointer-events: none;
+.artboard {
+  display: grid; place-items: center; aspect-ratio: 1.16;
+  background:
+    radial-gradient(ellipse 46% 42% at 46% 42%, color-mix(in oklab, var(--teal) 14%, transparent), transparent),
+    radial-gradient(ellipse 35% 29% at 60% 69%, color-mix(in oklab, var(--sand) 55%, transparent), transparent);
 }
-.fold-back { background: var(--sand); border-color: var(--sand-line); transform: translate(4%, 1%) rotate(12deg); }
-.fold-front {
-  border-color: var(--art-line); transform: rotate(-7deg);
-  background-color: var(--art-paper);
-  background-image: linear-gradient(var(--art-line) 1px, transparent 1px), linear-gradient(90deg, var(--art-line) 1px, transparent 1px);
-  background-size: 1.45rem 1.45rem;
+.artboard img {
+  width: 76%; height: auto; aspect-ratio: 1;
+  filter: drop-shadow(0 .4rem 1rem color-mix(in oklab, var(--teal) 15%, transparent));
 }
-.artboard img { position: relative; width: 76%; height: auto; aspect-ratio: 1; filter: drop-shadow(0 8px 6px #102a3828); }
 
 /* Homepage audio specimen */
 .example-section { margin-block: clamp(2rem, 4%, 3.2rem) clamp(2.25rem, 5%, 4rem); }
@@ -275,12 +273,9 @@ h1, h2, h3 { text-wrap: balance; }
   color: var(--muted); font-weight: 700; font-size: .8125rem;
 }
 .preview-center {
-  --canvas: color-mix(in srgb, var(--mist) 55%, var(--paper));
   display: grid; place-content: center; justify-items: center; gap: .95rem; padding: 1.75rem 1.25rem;
-  background-color: var(--canvas);
-  background-image: radial-gradient(ellipse at center, var(--canvas) 10%, transparent 78%),
-    radial-gradient(circle, var(--art-line) .85px, transparent 1px);
-  background-size: auto, 1rem 1rem;
+  background-color: var(--paper);
+  background-image: linear-gradient(145deg in oklab, var(--surface), var(--mist));
 }
 
 .profile-switch {

@@ -20,7 +20,6 @@
       </div>
     </div>
     <div class="artboard">
-      <div class="fold fold-back" aria-hidden="true"></div><div class="fold fold-front" aria-hidden="true"></div>
       <img src="/brand/furin.webp" width="736" height="736" alt={context.t('audio.furinAlt')} fetchpriority="high" />
     </div>
   </section>
