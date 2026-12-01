@@ -5,7 +5,7 @@ export default defineConfig({
   site: {
     name: 'QuaAudio',
     title: 'QuaAudio',
-    description: '面向 QuaEngine 的 Cleanroom 频谱无损与双耳空间感知 VBR 音频编解码器及双层固实音频包系统。',
+    description: '面向 QuaEngine 的 Cleanroom 音频编解码器与固实音频包。',
     url: 'https://audio.quaengine.com',
   },
   content: { root: 'content' },

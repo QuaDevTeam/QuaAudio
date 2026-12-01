@@ -6,11 +6,11 @@ image: "/brand/quaaudio.png"
 order: 1
 ---
 
-本页列出 `@quajs/quaaudio`（`0.1.0`，Node.js `>= 20.0.0`）全部子路径导出的函数与类型定义。
+以下签名对应 `@quajs/quaaudio` `0.1.0`（要求 Node.js `>= 20.0.0`）。
 
 ## 核心入口（`@quajs/quaaudio`）
 
-同时重导出 `@quajs/quaaudio/header` 全部符号及以下 WASM 编解码函数：
+重导出 `@quajs/quaaudio/header` 全部符号及以下 WASM 编解码函数：
 
 ### `initQuaAudioWasm` / `getQuaAudioWasmSync`
 
@@ -30,7 +30,7 @@ export async function encodeWavToQuaAudio(
 ): Promise<Uint8Array>
 ```
 
-将 RIFF/WAVE 字节流编码为 `.qaa`。默认 `mode: 'lossless'`、`solid: true`、`targetRatio: 8.0`（VBR 时）。
+将 RIFF/WAVE 字节流编码为 `.qaa`。默认 `mode: 'lossless'`、`solid: true`、`targetRatio: 8.0`（VBR 模式）。
 
 ### `encodePcmToQuaAudio`
 
@@ -41,7 +41,7 @@ export async function encodePcmToQuaAudio(
 ): Promise<Uint8Array>
 ```
 
-将交错 PCM 采样编码为 `.qaa`。无损模式下 `Int32Array` 默认按 `'int24'`、`Int16Array` 按 `'int16'`；有损模式下若未传 `precision` 则默认记录 `'int16'`。
+将交错 PCM 采样编码为 `.qaa`。无损模式下 `Int32Array` 默认按 `'int24'`、`Int16Array` 按 `'int16'`；有损模式下未传 `precision` 时默认记录 `'int16'`。
 
 ### `decodeQuaAudio`
 
@@ -98,8 +98,6 @@ export function encodeDecodedToWav(decoded: DecodedQuaAudio): Uint8Array
 
 将 `DecodedQuaAudio` 还原写入标准 RIFF/WAVE 字节缓冲区（支持 8 / 16 / 24-bit PCM 及 IEEE Float32）。
 
----
-
 ## 零 WASM 头部模块（`@quajs/quaaudio/header`）
 
 ### 常量与魔数
@@ -121,8 +119,6 @@ export function createQuaAudioPointer(info: Omit<QuaAudioPointerInfo, 'durationS
 export function precisionToCode(p?: QuaAudioSamplePrecision): number
 export function codeToPrecision(code: number): QuaAudioSamplePrecision
 ```
-
----
 
 ## WebAudio 集成（`@quajs/quaaudio/web-audio`）
 
@@ -146,8 +142,6 @@ export async function decodeQuaAudioToAudioBuffer(
 
 当 `bytes` 为 `QAAR` 引用桩时，`decodeQuaAudioToAudioBuffer` 会剥离 `ptr.bankPath` 开头的 `data/` 前缀后调用 `loadBankBytes` 并按 `ptr.trackKey` 解码。
 
----
-
 ## 旧宿主 WAV 还原（`@quajs/quaaudio/assets`）
 
 ```ts
@@ -162,8 +156,6 @@ export async function resolveQuaAudioToWavBytes(
 ```
 
 若传入的既非 `.qaa` 也非 `QAAR`，直接原样返回 `bytes`。
-
----
 
 ## Quack 资产打包管线（`@quajs/quaaudio/quack`）
 

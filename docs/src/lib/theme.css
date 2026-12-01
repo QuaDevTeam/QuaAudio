@@ -100,7 +100,8 @@ h1, h2, h3 { text-wrap: balance; }
 }
 .sd-sidebar .sd-sidebar-link.sd-active::after { display: none; }
 .sd-doc-eyebrow-mark { border-radius: 50%; }
-.sd-doc .sd-prose > h2:first-child { border-top: none; padding-top: 0; }
+.sd-doc .sd-prose > h2:first-of-type,
+.sd-prose hr + h2 { border-top: none; padding-top: 0; }
 .sd-topbar-menu.sd-open { border-radius: 0 0 1rem 1rem; }
 .sd-doc-shell {
   padding-block-start: clamp(1.25rem, 2.5vw, 2.25rem);

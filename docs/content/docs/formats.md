@@ -5,7 +5,7 @@ image: "/brand/quaaudio.png"
 order: 7
 ---
 
-QuaAudio 定义了三种以小端序（Little-Endian）与 LEB128 变长整数编码的自描述二进制格式，全部均可在零 WASM 依赖的纯脚本环境下解析头部与魔数。
+三种容器均使用小端序（Little-Endian）与 LEB128 变长整数编码，可在不加载 WASM 的纯脚本环境下解析头部与魔数。
 
 ## MIME 类型与魔数总览
 
@@ -15,7 +15,7 @@ QuaAudio 定义了三种以小端序（Little-Endian）与 LEB128 变长整数�
 | 多音轨固实音频库 | `.qaab` | `QAAB`（`51 41 41 42`） | `application/x-quaaudio-bank` | 跨音轨 3 流固实包，含尾部 CRC-32 |
 | 固实库逻辑引用桩 | — | `QAAR`（`51 41 41 52`） | `audio/x-quaaudio-ref` | 写回原逻辑路径的紧凑指针（指向 `.qaab` 内音轨） |
 
-## 1. `.qaa` 容器格式（`QAA1`）
+## `.qaa` 容器格式（`QAA1`）
 
 ### 固定 48 字节文件头（`QaaHeader`）
 
@@ -40,24 +40,24 @@ QuaAudio 定义了三种以小端序（Little-Endian）与 LEB128 变长整数�
 紧接 48 字节文件头之后：
 
 1. `num_clusters`（`u32 LE`，4 字节）
-2. `num_clusters` 个 `ClusterEntry` 定长记录（每条 **20 字节**）：
+2. `num_clusters` 个 `ClusterEntry` 定长记录（每条 20 字节）：
    - `sample_offset`（`u64 LE`）
    - `sample_count`（`u32 LE`）
    - `compressed_size`（`u32 LE`）
    - `flags`（`u32 LE`，如全零簇标记 `0x01`、M/S 立体声标记 `0x02`）
 3. 依次排列的各簇压缩载荷。
 
-## 2. `.qaab` 固实音频库（`QAAB`）
+## `.qaab` 固实音频库（`QAAB`）
 
 | 区域 | 编码方式 | 内容说明 |
 | --- | --- | --- |
 | 文件头（8 B） | 定长 | `QAAB`（4 B）+ `version = 1`（1 B）+ `flags`（1 B，`bit 0 = 1` 表示内含 256 项 LBG 包络码本）+ `reserved`（2 B `0`） |
 | LBG 码本（可选） | Varint 长度 + `solid_compress` | 平铺 `256 × 32` 字节的 32 频带谱包络码本 |
 | 索引目录（`dir`） | Varint 长度 + `solid_compress` | 固实区块表（`comp_s0/s1/s2/raw_rem` 字节数）+ 按声学指纹 TSP 排好序的音轨元数据及每簇切片偏移 |
-| 固实区块载荷 | 原生压缩分片序列 | 依次存储每个 Chunk 的 `comp_s0`（meta/ctrl）、`comp_s1`（quot）、`comp_s2`（micro）与未污染的 `raw_remainders` |
+| 固实区块载荷 | 原生压缩分片序列 | 依次存储每个 Chunk 的 `comp_s0`（meta/ctrl）、`comp_s1`（quot）、`comp_s2`（micro）与原始 `raw_remainders` |
 | 校验尾（4 B） | `u32 LE` | 对之前全部字节计算的 IEEE 802.3 CRC-32 |
 
-## 3. `QAAR` 固实引用桩（`24 + bank_len + key_len` 字节）
+## `QAAR` 固实引用桩（`24 + bank_len + key_len` 字节）
 
 | 字节偏移 | 长度 | 类型 | 字段 | 说明 |
 | --- | --- | --- | --- | --- |

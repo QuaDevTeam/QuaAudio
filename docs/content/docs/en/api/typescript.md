@@ -6,7 +6,7 @@ image: "/brand/quaaudio.png"
 order: 1
 ---
 
-All signatures below reflect `@quajs/quaaudio` (`0.1.0`, `engines.node >= 20.0.0`).
+All signatures below correspond to `@quajs/quaaudio` `0.1.0` (`engines.node >= 20.0.0`).
 
 ## Root entry (`@quajs/quaaudio`)
 
@@ -88,7 +88,7 @@ export async function decodeSolidBankTrack(
 export async function unmountSolidBank(bankBytes: Uint8Array): Promise<void>
 ```
 
-`decodeSolidBankTrack` automatically mounts `bankBytes` into WASM's 4-slot bounded LRU bank cache via `WeakMap`; `unmountSolidBank` releases the cached handle immediately.
+`decodeSolidBankTrack` mounts `bankBytes` into WASM's 4-slot bounded LRU bank cache via `WeakMap`; `unmountSolidBank` releases the cached handle immediately.
 
 ### `encodeDecodedToWav`
 
@@ -97,8 +97,6 @@ export function encodeDecodedToWav(decoded: DecodedQuaAudio): Uint8Array
 ```
 
 Serializes `DecodedQuaAudio` back to standard RIFF/WAVE (`8`/`16`/`24`-bit integer PCM or IEEE Float32).
-
----
 
 ## Zero-WASM header utilities (`@quajs/quaaudio/header`)
 
@@ -122,8 +120,6 @@ export function precisionToCode(p?: QuaAudioSamplePrecision): number
 export function codeToPrecision(code: number): QuaAudioSamplePrecision
 ```
 
----
-
 ## WebAudio integration (`@quajs/quaaudio/web-audio`)
 
 ```ts
@@ -146,8 +142,6 @@ export async function decodeQuaAudioToAudioBuffer(
 
 For `QAAR` stubs, `decodeQuaAudioToAudioBuffer` strips the leading `data/` prefix from `ptr.bankPath` before invoking `loadBankBytes`.
 
----
-
 ## Legacy WAV fallback (`@quajs/quaaudio/assets`)
 
 ```ts
@@ -162,8 +156,6 @@ export async function resolveQuaAudioToWavBytes(
 ```
 
 Resolves `.qaa` or `QAAR` payloads into RIFF/WAVE bytes; non-QuaAudio inputs are returned unchanged.
-
----
 
 ## Quack bundler pipeline (`@quajs/quaaudio/quack`)
 

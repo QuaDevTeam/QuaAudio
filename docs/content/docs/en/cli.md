@@ -5,7 +5,7 @@ image: "/brand/quaaudio.png"
 order: 4
 ---
 
-The native Rust `quaaudio` binary (`native/src/bin/quaaudio.rs`) exposes five subcommands for encoding single tracks, restoring exact WAVs, packing directory trees into `.qaab` solid banks, extracting individual clips, and inspecting metadata.
+The native Rust `quaaudio` CLI source is located at `native/src/bin/quaaudio.rs`.
 
 ## Building the binary
 

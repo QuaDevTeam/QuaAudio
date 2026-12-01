@@ -5,9 +5,7 @@ image: "/brand/quaaudio.png"
 order: 1
 ---
 
-`@quajs/quaaudio` embeds the cleanroom WebAssembly codec binary inline as Base64 (`src/wasm-binary.generated.ts`), requiring zero external `.wasm` asset hosting or fetch configuration. It runs identically in browsers, Node.js (`>= 20.0.0`), Cloudflare Workers, and constrained JavaScript realms.
-
-> **Reference:** Full signatures and field definitions are documented in the [TypeScript API Reference](/docs/en/api/typescript).
+`@quajs/quaaudio` embeds the cleanroom WebAssembly codec binary inline as Base64 (`src/wasm-binary.generated.ts`), requiring no external `.wasm` hosting or fetch configuration. It runs identically in browsers, Node.js (`>= 20.0.0`), Cloudflare Workers, and constrained JavaScript realms. Full signatures and field definitions are in the [TypeScript API Reference](/docs/en/api/typescript).
 
 ## Package installation & subpaths
 
@@ -29,18 +27,18 @@ The package exports five runtime-focused ESM entry points:
 
 ### Encoding raw PCM arrays
 
-`encodePcmToQuaAudio` accepts `Int16Array`, `Int32Array`, or `Float32Array` interleaved samples normalized to `[-1, 1]`. Lossless spectral compression with solid frame clusters (`solid: true`) is the default:
+`encodePcmToQuaAudio` accepts `Int16Array`, `Int32Array`, or `Float32Array` interleaved samples normalized to `[-1, 1]`. Lossless spectral compression with solid frame clusters (`solid: true`) is enabled by default. When encoding an `Int32Array` in lossless mode without specifying `precision`, it defaults to `'int24'`; `Int16Array` inputs select `'int16'`.
 
 ```ts
 import { decodeQuaAudio, encodePcmToQuaAudio } from '@quajs/quaaudio'
 
-// 1. Default: Deterministic Spectral Lossless (bit-exact integer recovery)
+// Default: deterministic spectral lossless (bit-exact integer recovery)
 const losslessQaa = await encodePcmToQuaAudio(pcmInt16, {
   sampleRate: 48000,
   channels: 2,
 })
 
-// 2. Perceptual Spatial VBR targeting a specific ratio (e.g. 12:1)
+// Perceptual spatial VBR targeting a specific ratio (e.g. 12:1)
 const lossyQaa = await encodePcmToQuaAudio(pcmFloat32, {
   sampleRate: 48000,
   channels: 2,
@@ -52,8 +50,6 @@ const lossyQaa = await encodePcmToQuaAudio(pcmFloat32, {
 const decoded = await decodeQuaAudio(losslessQaa)
 // Lossless decodes also expose exact integer PCM in decoded.exactPcmI32
 ```
-
-> **Note:** When encoding an `Int32Array` in lossless mode without specifying `precision`, `encodePcmToQuaAudio` defaults to `'int24'`; `Int16Array` inputs automatically select `'int16'`.
 
 ### Encoding WAV files and solid banks
 
@@ -78,16 +74,16 @@ const line1 = await decodeSolidBankTrack(bankBytes, 'voice/ch01/001.wav')
 
 ## Mounted `.qaab` LRU handles in WASM
 
-Repeatedly decoding clips from the same `.qaab` bank uses a `WeakMap` keyed by the `Uint8Array` instance and a **4-slot bounded LRU handle cache** inside WASM:
+Repeatedly decoding clips from the same `.qaab` bank uses a `WeakMap` keyed by the `Uint8Array` instance and a 4-slot bounded LRU handle cache inside WASM:
 
 - The first `decodeSolidBankTrack(bankBytes, trackKey)` mounts `bankBytes`, verifies its CRC-32, and parses the directory once.
 - Subsequent calls with the same `bankBytes` instance pass only the track key string to WASM.
-- If a fifth distinct bank evicts an older handle (`-2`), the JS wrapper automatically re-mounts and retries without error.
+- If a fifth distinct bank evicts an older handle (`-2`), the JS wrapper re-mounts and retries automatically.
 - Call `await unmountSolidBank(bankBytes)` to eagerly release WASM memory when unloading a scene or asset bundle.
 
 ## Playing directly in WebAudio
 
-`@quajs/quaaudio/web-audio` converts `.qaa` streams or `QAAR` solid-bank pointers straight into full-precision 32-bit float `AudioBuffer` objects, bypassing browser MP3/Ogg resamplers and lowpass filters:
+`@quajs/quaaudio/web-audio` converts `.qaa` streams or `QAAR` solid-bank pointers into 32-bit float `AudioBuffer` objects, bypassing browser MP3/Ogg resamplers and lowpass filters:
 
 ```ts
 import { decodeQuaAudioToAudioBuffer } from '@quajs/quaaudio/web-audio'
@@ -123,7 +119,7 @@ const wavBytes = await resolveQuaAudioToWavBytes(assetBytes, {
 
 ## Zero-WASM header inspection
 
-`@quajs/quaaudio/header` (also re-exported from the root entry) parses headers and pointers in pure JavaScript without loading WASM. UTF-8 `TextEncoder` / `TextDecoder` instances are created lazily on first use so the module imports cleanly even inside minimal QuickJS realms:
+`@quajs/quaaudio/header` (also re-exported from the root entry) parses headers and pointers in pure JavaScript without loading WASM. UTF-8 `TextEncoder` / `TextDecoder` instances are created lazily on first use so the module imports cleanly inside minimal QuickJS realms:
 
 ```ts
 import {

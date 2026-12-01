@@ -6,7 +6,7 @@ image: "/brand/quaaudio.png"
 order: 2
 ---
 
-The `quaaudio` crate (`0.1.0`, Rust `edition = "2021"`, zero third-party dependencies) re-exports all primary symbols at the crate root.
+`quaaudio` crate version `0.1.0` (`edition = "2021"`, zero third-party dependencies) re-exports all primary symbols at the crate root.
 
 ## Crate root (`quaaudio`)
 
@@ -60,7 +60,7 @@ impl QaaStreamDecoder {
 }
 ```
 
-- `read_interleaved_f32` writes channel-aligned interleaved floats into `dst` and returns the number of `f32` values written (`0` at EOF).
+`read_interleaved_f32` writes channel-aligned interleaved floats into `dst` and returns the number of `f32` values written (`0` at EOF).
 
 ## Solid audio banks (`bank`)
 
@@ -86,12 +86,12 @@ impl SolidBankArchive {
 
 ## Container formats & errors (`format`)
 
-- **Constants**: `QAA_MAGIC`, `QAAB_MAGIC`, `QAAR_MAGIC`, `FORMAT_VERSION = 1`, `FRAME_SAMPLES = 1024`, `SHORT_SAMPLES = 128`, `SHORT_BLOCKS_PER_FRAME = 8`, `DEFAULT_CLUSTER_FRAMES = 64`.
-- **Enums**:
+- Constants: `QAA_MAGIC`, `QAAB_MAGIC`, `QAAR_MAGIC`, `FORMAT_VERSION = 1`, `FRAME_SAMPLES = 1024`, `SHORT_SAMPLES = 128`, `SHORT_BLOCKS_PER_FRAME = 8`, `DEFAULT_CLUSTER_FRAMES = 64`.
+- Enums:
   - `CodecMode::Lossless` (default) | `CodecMode::LossyVbr { target_ratio_x100: u32 }`
   - `SamplePrecision::{Int8, Int16, Int24, Float32}`
-- **Structs**: `QaaHeader`, `ClusterEntry`, `QaarPointer`, `QuaAudioError`.
-- **Predicates**: `is_qaa`, `is_qaab`, `is_qaar`.
+- Structs: `QaaHeader`, `ClusterEntry`, `QaarPointer`, `QuaAudioError`.
+- Predicates: `is_qaa`, `is_qaab`, `is_qaar`.
 
 ## WAV helpers (`wav`)
 

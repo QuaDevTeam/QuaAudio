@@ -5,7 +5,7 @@ image: "/brand/quaaudio.png"
 order: 7
 ---
 
-QuaAudio defines three little-endian self-describing binary containers whose headers and magic bytes can be inspected without instantiating WebAssembly.
+All three containers use little-endian encoding and LEB128 varints, and their headers and magic bytes can be parsed without WebAssembly.
 
 ## Magic headers & MIME types
 
@@ -15,7 +15,7 @@ QuaAudio defines three little-endian self-describing binary containers whose hea
 | Multi-track solid bank | `.qaab` | `QAAB` (`51 41 41 42`) | `application/x-quaaudio-bank` | Cross-track 3-stream solid chunks with trailing CRC-32 |
 | Bank reference stub | — | `QAAR` (`51 41 41 52`) | `audio/x-quaaudio-ref` | Compact logical-path pointer targeting `(bankPath, trackKey)` |
 
-## 1. `.qaa` track format (`QAA1`)
+## `.qaa` track format (`QAA1`)
 
 ### Fixed 48-byte header (`QaaHeader`)
 
@@ -47,7 +47,7 @@ Immediately following the 48-byte header:
    - `flags` (`u32 LE`, e.g., all-zero cluster `0x01`, M/S stereo `0x02`)
 3. Contiguous cluster payload blocks.
 
-## 2. `.qaab` solid audio bank (`QAAB`)
+## `.qaab` solid audio bank (`QAAB`)
 
 | Region | Encoding | Contents |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ Immediately following the 48-byte header:
 | Solid chunks | Concatenated stream blocks | For each chunk: `comp_s0` (`meta`/`ctrl`), `comp_s1` (`quot`), `comp_s2` (`micro`), and `raw_remainders` |
 | Trailer (4 B) | `u32 LE` | IEEE 802.3 CRC-32 computed over every preceding byte |
 
-## 3. `QAAR` pointer record (`24 + bank_len + key_len` bytes)
+## `QAAR` pointer record (`24 + bank_len + key_len` bytes)
 
 | Byte range | Size | Type | Field | Description |
 | --- | --- | --- | --- | --- |

@@ -6,12 +6,7 @@ image: "/brand/quaaudio.png"
 order: 8
 ---
 
-本节收录 QuaAudio 全部公开接口的精确签名、选项默认值与错误契约，覆盖 TypeScript/WASM 包 `@quajs/quaaudio` 与纯 Rust crate `quaaudio`。
-
-## 子模块导航
-
-- [**TypeScript / WASM API 参考**](/docs/api/typescript) — `@quajs/quaaudio`、`./web-audio`、`./assets`、`./quack` 与 `./header` 全部函数与类型定义。
-- [**Rust API 参考**](/docs/api/rust) — `quaaudio` crate 全部公开模块、结构体、枚举与方法签名。
+按语言查阅完整签名与类型定义：[TypeScript / WASM API 参考](/docs/api/typescript)、[Rust API 参考](/docs/api/rust)。
 
 ## 入口总览
 
@@ -29,7 +24,7 @@ order: 8
 
 | 模块 | 核心导出 |
 | --- | --- |
-| `quaaudio`（根模块） | `decode_qaa`、`pcm_i32_to_f32` 以及从各子模块重导出的全部常用类型与函数 |
+| `quaaudio`（根模块） | `decode_qaa`、`pcm_i32_to_f32` 以及从各子模块重导出的常用类型与函数 |
 | `quaaudio::format` | `QaaHeader`、`ClusterEntry`、`QaarPointer`、`CodecMode`、`SamplePrecision`、`QuaAudioError`、`is_qaa`/`is_qaab`/`is_qaar` |
 | `quaaudio::lossless` | `encode_lossless_qaa`、`decode_lossless_qaa` |
 | `quaaudio::lossy` | `encode_lossy_vbr_qaa`、`decode_lossy_vbr_qaa` |

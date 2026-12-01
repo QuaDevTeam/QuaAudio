@@ -1,14 +1,14 @@
-<h1 align="center">
+<p align="center">
   <a href="https://audio.quaengine.com/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/brand/readme-dark.png">
       <img src="assets/brand/readme-light.png" width="100%" alt="QuaAudio · IntMDCT、空间 VBR 与 .qaab 固实包 · 海青玻璃风铃">
     </picture>
   </a>
-</h1>
+</p>
 
-<p align="center"><b>面向 QuaEngine 的 Cleanroom 频谱无损与空间感知音频编解码器。</b><br>
-确定性 IntMDCT 无损压缩、全频带双耳空间 VBR 与跨音轨固实 <code>.qaab</code> 音频包，原生运行于 Rust、WASM 与 Quack。</p>
+<p align="center"><b>面向 QuaEngine 的 Cleanroom 频谱无损与双耳空间感知音频编解码器。</b><br>
+提供确定性 IntMDCT 无损压缩、全频带双耳空间 VBR 与跨音轨 <code>.qaab</code> 固实音频包，运行于 Rust、WASM 与 Quack。</p>
 
 <p align="center"><a href="https://audio.quaengine.com/">在线示例</a> · <a href="https://audio.quaengine.com/docs/typescript/">TypeScript 与 WebAudio</a> · <a href="https://audio.quaengine.com/docs/rust/">Rust 与流式解码</a> · <a href="https://audio.quaengine.com/docs/quack/">Quack 固实包</a> · <a href="https://audio.quaengine.com/docs/api/">API 参考</a> · <a href="CLEANROOM.md">Cleanroom 说明</a> · <a href="README.md">English</a></p>
 
@@ -18,10 +18,10 @@
 import { encodePcmToQuaAudio, inspectQuaAudio } from '@quajs/quaaudio'
 import { decodeQuaAudioToAudioBuffer } from '@quajs/quaaudio/web-audio'
 
-// 1. 默认：确定性 Q24 IntMDCT 频谱无损 + 帧簇固实压缩
+// 默认启用 Q24 IntMDCT 频谱无损与帧簇固实压缩
 const lossless = await encodePcmToQuaAudio(pcmInt16, { sampleRate: 48000, channels: 2 })
 
-// 2. 全频带双耳空间感知 VBR，目标压缩比 12:1
+// 全频带双耳空间感知 VBR，目标压缩比 12:1
 const spatialVbr = await encodePcmToQuaAudio(pcmFloat32, {
   sampleRate: 48000,
   channels: 2,
@@ -30,11 +30,11 @@ const spatialVbr = await encodePcmToQuaAudio(pcmFloat32, {
 })
 
 const info = inspectQuaAudio(spatialVbr)
-// 同时兼容独立 .qaa 流与 QAAR 固实包引用桩，直接输出 WebAudio AudioBuffer
+// 支持独立 .qaa 流与 QAAR 固实包引用桩，输出 WebAudio AudioBuffer
 const buffer = await decodeQuaAudioToAudioBuffer(audioCtx, lossless, loadBankAsset)
 ```
 
-`@quajs/quaaudio` 将编译好的 Cleanroom WebAssembly 引擎内联打包在 ESM 模块内，在浏览器、Node.js（`>= 20`）和 Cloudflare Workers 中无需配置额外 `.wasm` 静态路由即可运行；配合 `@quajs/quaaudio/header` 可在零 WASM 条件下解析头部，配合 `@quajs/quaaudio/assets` 可按需输出标准 WAV。详见 [TypeScript 与 WebAudio 指南](https://audio.quaengine.com/docs/typescript/)。
+`@quajs/quaaudio` 将 WebAssembly 引擎内联打包在 ESM 模块内，在浏览器、Node.js（`>= 20`）和 Cloudflare Workers 中无需单独配置 `.wasm` 静态路由。`@quajs/quaaudio/header` 可在不加载 WASM 的情况下解析头部，`@quajs/quaaudio/assets` 用于按需输出标准 WAV。详见 [TypeScript 与 WebAudio 指南](https://audio.quaengine.com/docs/typescript/)。
 
 ## 在 Rust 中编码、流式解码与挂载固实包
 
@@ -58,9 +58,9 @@ pub fn stream_and_serve(pcm: &[i32], bank_bytes: Arc<[u8]>) -> Result<Vec<f32>, 
 }
 ```
 
-`quaaudio` crate 零第三方依赖。`QaaStreamDecoder` 仅读取 48 字节 `QaaHeader` 与簇索引表，即可在受限内存中按 ~1.36 秒簇逐段解码长篇 BGM 并保持跨簇 TDAC 重叠连续；`SolidBankArchive` 内建 `O(1)` 音轨索引与 2 槽位已解压固实块 LRU 缓存。详见 [Rust 与流式解码指南](https://audio.quaengine.com/docs/rust/)。
+`quaaudio` crate 不依赖第三方外部 crate。`QaaStreamDecoder` 只读取 48 字节 `QaaHeader` 与簇索引表即可按约 1.36 秒的簇逐段解码长音轨并保持跨簇 TDAC 重叠连续；`SolidBankArchive` 内置基于 `HashMap` 的 `O(1)` 音轨索引与 2 槽位已解压固实块 LRU 缓存。详见 [Rust 与流式解码指南](https://audio.quaengine.com/docs/rust/)。
 
-## 通过 Quack 自动化固实打包
+## 通过 Quack 打包固实音频
 
 ```ts
 import { defineConfig } from '@quajs/quack'
@@ -69,32 +69,32 @@ export default defineConfig({
   source: './assets',
   output: './dist/game.qpk',
   format: 'qpk',
-  // 默认：短音轨 (<15s) 跨文件 .qaab 固实分片 + QAAR 指针，长音轨 (>=15s) 独立 .qaa 流式播放
+  // 默认将短音轨 (<15s) 写入 .qaab 固实分片并留下 QAAR 引用桩，长音轨 (>=15s) 保留独立 .qaa
   solidAudio: true,
-  // 或指定目标压缩率的听感空间 VBR 打包：
+  // 也可指定目标压缩率的空间 VBR：
   // solidAudio: { mode: 'lossy', targetRatio: 12 },
 })
 ```
 
-打包器会按语种与目录分组，使用 32 频带 Bark 声学指纹执行贪心最近邻 TSP 重排，并将结果写入 `data/__quaaudio__/solid.qaab` 分片，同时在原始逻辑路径写回紧凑 `QAAR` 引用桩——QuaScript（`.qs`）中的 `@PlayBGM`、`@PlayVoice` 路径无需任何修改。详见 [Quack 资产打包](https://audio.quaengine.com/docs/quack/) 与 [容器格式规范](https://audio.quaengine.com/docs/formats/)。
+打包器按语种与目录分组，使用 32 频带 Bark 声学指纹执行贪心最近邻 TSP 重排并写入 `data/__quaaudio__/solid.qaab` 分片，同时在原逻辑路径写入紧凑 `QAAR` 引用桩，QuaScript（`.qs`）中的 `@PlayBGM`、`@PlayVoice` 路径无需修改。详见 [Quack 资产打包](https://audio.quaengine.com/docs/quack/) 与 [容器格式规范](https://audio.quaengine.com/docs/formats/)。
 
-## 模式对比与 V2 基准测试亮点
+## 模式对比与基准数据
 
-| 目标场景 | 容器格式 | 核心技术路径 | 适用特点 |
+| 目标场景 | 容器格式 | 核心路径 | 适用特点 |
 | --- | --- | --- | --- |
-| 频谱无损单轨 | `.qaa`（`QAA1`） | 三步剪切 `IntMDCT`（`Q24` 定点三角）+ 6 级空白/M-S/频带省略 + `LPC-8` 竞选 | 跨 `x86_64` / `aarch64` / `wasm32` 100% 逐比特无损（`maxAbsDiff = 0`），长 BGM 流式解码 |
-| 听感空间 VBR | `.qaa`（`QAA1`） | 全频带 Princen-Bradley MDCT + Bark/Terhardt 掩蔽 + `<2.6 kHz` ITD / `>2.6 kHz` `QAA-Spatial` | 精确逼近 `8:1`–`24:1` 目标压缩比，保留 12–22 kHz 高频空气感与双耳宽广声场 |
-| 多音轨固实库 | `.qaab` + `QAAR` | Bark 声学指纹 TSP 重排 + 256 项 LBG 包络码本 + 3 流 Lazy LZ77 + `mag_ctx8` rANS（1 MiB 窗口） | Galgame 角色台词、UI 音效与多变体环境音集合 |
+| 频谱无损单轨 | `.qaa`（`QAA1`） | 三步剪切 `IntMDCT`（`Q24` 定点三角）+ 6 级空白/M-S/频带省略 + `LPC-8` 竞选 | 跨 `x86_64` / `aarch64` / `wasm32` 逐比特无损（`maxAbsDiff = 0`），支持长 BGM 流式解码 |
+| 听感空间 VBR | `.qaa`（`QAA1`） | 全频带 Princen-Bradley MDCT + Bark/Terhardt 掩蔽 + `<2.6 kHz` ITD / `>2.6 kHz` `QAA-Spatial` | 逼近 `8:1`–`24:1` 目标压缩比，保留 12–22 kHz 高频空气感与双耳声场 |
+| 多音轨固实库 | `.qaab` + `QAAR` | Bark 声学指纹 TSP 重排 + 256 项 LBG 包络码本 + 3 流 Lazy LZ77 + `mag_ctx8` rANS（1 MiB 窗口） | 角色台词、UI 音效与多变体环境音集合 |
 
-由 `pnpm run bench` 实测（V2，48 kHz 立体声）：
+由 `pnpm run bench` 实测（48 kHz 立体声）：
 
-| 基准项目 | QuaAudio V2 | 对照结果 |
+| 基准项目 | QuaAudio | 对照结果 |
 | --- | --- | --- |
-| 角色台词无损压缩（4 秒，768,044 B WAV） | **48,003 B（`16.00×`，`maxAbsDiff = 0`）** | FLAC-8：`52,583 B`（`14.61×`）— **体积再小 8.7%** |
-| 12 条交错角色台词固实包（2,304,528 B WAV） | **固实 `.qaab` `75,969 B`（`30.34×`）** | 独立 `.qaa` 合计：`155,028 B`（`14.87×`）— **额外节省 -51.0%** |
-| 空间 VBR `12:1`（~128 kbps，3 秒母带） | **`12.03×`（`47,899 B`）**，高频保持 `+0.10 dB`，HF LSD **`10.20 dB`**，ILD 误差 `0.10 dB` | HF LSD：MP3 `58.61 dB`、Vorbis `42.64 dB`、Opus `14.96 dB` |
-| 空间 VBR `16:1`（~95 kbps，3 秒母带） | **`16.21×`（`35,528 B`）**，高频保持 `-0.10 dB`，HF LSD **`11.08 dB`**，ILD 误差 `0.12 dB` | HF LSD：MP3 `64.48 dB`、Vorbis `42.64 dB`、Opus `15.72 dB` |
-| 空间 VBR `24:1`（~66 kbps，3 秒母带） | **`23.43×`（`24,588 B`）**，高频保持 `+0.17 dB`，HF LSD **`12.24 dB`** | MP3：`-91.61 dB` 强切高频（`83.20 dB` LSD） |
+| 角色台词无损压缩（4 秒，768,044 B WAV） | 48,003 B（`16.00×`，`maxAbsDiff = 0`） | FLAC-8：52,583 B（`14.61×`），比 FLAC-8 小 8.7% |
+| 12 条交错角色台词固实包（2,304,528 B WAV） | 固实 `.qaab` 75,969 B（`30.34×`） | 独立 `.qaa` 合计：155,028 B（`14.87×`），比独立文件合计小 51.0% |
+| 空间 VBR `12:1`（约 128 kbps，3 秒母带） | `12.03×`（47,899 B），高频保持 `+0.10 dB`，HF LSD `10.20 dB`，ILD 误差 `0.10 dB` | HF LSD：MP3 `58.61 dB`、Vorbis `42.64 dB`、Opus `14.96 dB` |
+| 空间 VBR `16:1`（约 95 kbps，3 秒母带） | `16.21×`（35,528 B），高频保持 `-0.10 dB`，HF LSD `11.08 dB`，ILD 误差 `0.12 dB` | HF LSD：MP3 `64.48 dB`、Vorbis `42.64 dB`、Opus `15.72 dB` |
+| 空间 VBR `24:1`（约 66 kbps，3 秒母带） | `23.43×`（24,588 B），高频保持 `+0.17 dB`，HF LSD `12.24 dB` | MP3：`-91.61 dB` 低通截止（`83.20 dB` LSD） |
 
 ## 命令行与本地验证
 

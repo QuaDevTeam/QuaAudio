@@ -6,7 +6,7 @@ image: "/brand/quaaudio.png"
 order: 2
 ---
 
-`quaaudio` crate（`0.1.0`，`edition = "2021"`，零第三方依赖）将核心符号同时重导出至 crate 根模块。
+`quaaudio` crate 版本为 `0.1.0`（`edition = "2021"`，无第三方依赖），核心符号均重导出至 crate 根模块。
 
 ## 根模块入口（`quaaudio`）
 
@@ -60,7 +60,7 @@ impl QaaStreamDecoder {
 }
 ```
 
-- `read_interleaved_f32` 将按声道对齐的采样写入 `dst`，返回写入的 `f32` 元素总个数（`frames * channels`），到达文件尾返回 `0`。
+`read_interleaved_f32` 将按声道对齐的采样写入 `dst`，返回写入的 `f32` 元素总个数（`frames * channels`），到达文件尾返回 `0`。
 
 ## 固实音频包（`bank`）
 
@@ -86,12 +86,12 @@ impl SolidBankArchive {
 
 ## 容器与基础类型（`format`）
 
-- **常量**：`QAA_MAGIC`、`QAAB_MAGIC`、`QAAR_MAGIC`、`FORMAT_VERSION = 1`、`FRAME_SAMPLES = 1024`、`SHORT_SAMPLES = 128`、`SHORT_BLOCKS_PER_FRAME = 8`、`DEFAULT_CLUSTER_FRAMES = 64`。
-- **模式与精度**：
+- 常量：`QAA_MAGIC`、`QAAB_MAGIC`、`QAAR_MAGIC`、`FORMAT_VERSION = 1`、`FRAME_SAMPLES = 1024`、`SHORT_SAMPLES = 128`、`SHORT_BLOCKS_PER_FRAME = 8`、`DEFAULT_CLUSTER_FRAMES = 64`。
+- 模式与精度：
   - `CodecMode::Lossless`（默认）| `CodecMode::LossyVbr { target_ratio_x100: u32 }`
   - `SamplePrecision::{Int8, Int16, Int24, Float32}`
-- **结构体**：`QaaHeader`、`ClusterEntry`、`QaarPointer`、`QuaAudioError`。
-- **识别辅助**：`is_qaa`、`is_qaab`、`is_qaar`。
+- 结构体：`QaaHeader`、`ClusterEntry`、`QaarPointer`、`QuaAudioError`。
+- 识别辅助：`is_qaa`、`is_qaab`、`is_qaar`。
 
 ## WAV 工具（`wav`）
 

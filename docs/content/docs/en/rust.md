@@ -5,9 +5,7 @@ image: "/brand/quaaudio.png"
 order: 2
 ---
 
-The `quaaudio` crate (located in `native/` with zero external third-party crates) is the core implementation behind both native binaries and the embedded WASM engine. Native Rust applications also gain direct access to **`QaaStreamDecoder`** for bounded-memory music streaming and **`SolidBankArchive`** for repeated bank playback.
-
-> **Reference:** Full struct and function signatures live in the [Rust API Reference](/docs/en/api/rust).
+The `quaaudio` crate (located in `native/` with no third-party crate dependencies) implements both the native binaries and the embedded WASM engine. Native Rust callers also have access to `QaaStreamDecoder` for bounded-memory streaming and `SolidBankArchive` for repeated bank playback. Full struct and function signatures are listed in the [Rust API Reference](/docs/en/api/rust).
 
 ## Adding the crate
 
@@ -32,12 +30,12 @@ use quaaudio::{
 };
 
 pub fn roundtrip_demo(pcm_i32: &[i32], pcm_f32: &[f32]) -> Result<(), QuaAudioError> {
-    // 1. Spectral lossless with solid clusters enabled
+    // Spectral lossless with solid clusters enabled
     let lossless = encode_lossless_qaa(pcm_i32, 2, 48_000, SamplePrecision::Int16, true)?;
     let dec = decode_qaa(&lossless)?;
     assert_eq!(dec.pcm_i32.as_deref(), Some(pcm_i32));
 
-    // 2. Perceptual spatial VBR targeting 12.0x compression
+    // Perceptual spatial VBR targeting 12.0x compression
     let lossy = encode_lossy_vbr_qaa(pcm_f32, 2, 48_000, SamplePrecision::Int16, 12.0, true)?;
     let lossy_dec = decode_qaa(&lossy)?;
     assert_eq!(lossy_dec.pcm_f32.len(), pcm_f32.len());
@@ -47,7 +45,7 @@ pub fn roundtrip_demo(pcm_i32: &[i32], pcm_f32: &[f32]) -> Result<(), QuaAudioEr
 
 ## `QaaStreamDecoder`: bounded-memory streaming
 
-Decoding an entire multi-minute BGM track into RAM at once allocates tens of megabytes of PCM. `QaaStreamDecoder` reads only the 48-byte `QaaHeader` and the 20-byte-per-cluster `ClusterEntry` table upfront, then decodes only the active 64-frame cluster (65,536 samples ≈ 1.36s at 48 kHz) as playback advances or seeks:
+Decoding an entire multi-minute BGM track into RAM allocates tens of megabytes of PCM. `QaaStreamDecoder` reads only the 48-byte `QaaHeader` and the 20-byte-per-cluster `ClusterEntry` table upfront, then decodes only the active 64-frame cluster (65,536 samples ≈ 1.36s at 48 kHz) as playback advances or seeks:
 
 ```rust
 use std::sync::Arc;
@@ -57,7 +55,7 @@ pub fn stream_bgm(qaa_bytes: Arc<[u8]>) -> Result<Vec<f32>, QuaAudioError> {
     let mut decoder = QaaStreamDecoder::new(qaa_bytes)?;
     let channels = decoder.header().channels as usize;
 
-    // Sample-accurate O(log C) seeking with seamless TDAC overlap continuity
+    // Sample-accurate O(log C) seeking with TDAC overlap continuity
     decoder.seek_to_sample(48_000 * 10)?;
 
     let mut ring_buf = vec![0.0f32; 512 * channels];
@@ -73,14 +71,11 @@ pub fn stream_bgm(qaa_bytes: Arc<[u8]>) -> Result<Vec<f32>, QuaAudioError> {
 }
 ```
 
-Key behavior:
-
-- **Zero-work silence regions:** Seeking or reading inside `leading_silent_samples` or trailing silence fills zeros directly without touching cluster payloads.
-- **Exact TDAC continuity across VBR clusters:** In `LossyVbr` mode, `QaaStreamDecoder` carries `lossy_tail` overlap buffers across clusters and restores overlap state accurately even on arbitrary mid-track seeks.
+Seeking or reading inside `leading_silent_samples` or trailing silence writes zeros directly without allocating or decompressing clusters. In `LossyVbr` mode, `QaaStreamDecoder` maintains `lossy_tail` overlap buffers across clusters and restores overlap state accurately across mid-track seeks to match `decode_qaa`.
 
 ## Building and serving `.qaab` solid banks
 
-When playing many dialogue lines or sound effects from a bank, use `SolidBankArchive::open` rather than stateless `decode_bank_track`. `SolidBankArchive` validates the bank CRC-32 and decompresses the directory once, indexes tracks in a `HashMap`, and maintains a mutex-guarded **2-slot LRU cache** of decompressed solid chunks:
+When playing many dialogue lines or sound effects from a bank, use `SolidBankArchive::open` rather than stateless `decode_bank_track`. `SolidBankArchive` validates the bank CRC-32 and decompresses the directory once, indexes tracks in a `HashMap`, and maintains a mutex-guarded 2-slot LRU cache of decompressed solid chunks:
 
 ```rust
 use std::sync::Arc;

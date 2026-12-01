@@ -5,15 +5,13 @@ image: "/brand/quaaudio.png"
 order: 4
 ---
 
-原生 Rust 二进制 `quaaudio`（源码位于 `native/src/bin/quaaudio.rs`）提供五个子命令，可用于本地编码、解码回 WAV、批量压制 `.qaab` 固实音频包以及检视文件结构。
+原生 Rust 命令行工具 `quaaudio` 的源码位于 `native/src/bin/quaaudio.rs`。
 
-## 编译或安装 CLI
+## 编译 CLI
 
 ```sh
-# Release 优化编译
 cargo build --release --manifest-path native/Cargo.toml --bin quaaudio
-
-# 二进制位于 native/target/release/quaaudio
+# 编译产物位于 native/target/release/quaaudio
 ```
 
 ## 命令速查
@@ -37,7 +35,7 @@ quaaudio encode input.wav -o output.qaa
 # 听感空间 VBR，目标压缩比 12:1
 quaaudio encode master.wav -o bgm.qaa --lossy --ratio 12
 
-# 传入 FLAC / OGG / MP3 / M4A（自动调用 PATH 中的 ffmpeg 解码为 24-bit PCM 再编码）
+# 非 WAV 输入（FLAC / OGG / MP3 / M4A）会调用 PATH 中的 ffmpeg 解码为 24-bit PCM 后编码
 quaaudio encode voice.flac -o voice.qaa
 ```
 
@@ -46,25 +44,25 @@ quaaudio encode voice.flac -o voice.qaa
 - `--ratio <N>` / `--target-ratio <N>`：指定目标压缩比，默认 `8.0`。
 - `--no-solid`：关闭单轨帧簇内的跨帧 LZ77 + rANS 压缩。
 
-### `decode`：将 `.qaa` 解码为精确 WAV
+### `decode`：将 `.qaa` 解码为 WAV
 
 ```sh
 quaaudio decode output.qaa -o restored.wav
 ```
 
-无损模式将按原始精度（8 / 16 / 24-bit）原样写回 RIFF/WAVE；有损 VBR 模式调用 `write_wav_exact` 写出对应位深或 32-bit 浮点 WAV。
+无损模式按原始精度（8 / 16 / 24-bit）写回 RIFF/WAVE；有损 VBR 模式通过 `write_wav_exact` 写出对应位深或 32-bit 浮点 WAV。
 
 ### `bank`：打包多音轨 `.qaab` 固实音频库
 
 ```sh
-# 递归扫描 ./assets/audio 下所有支持的音频文件，保留相对路径作为 track_key
+# 递归扫描 ./assets/audio 下受支持的音频文件，保留相对路径作为 track_key
 quaaudio bank ./assets/audio -o ./dist/audio.qaab
 
-# 指定多个目录或单独文件，以 12:1 空间 VBR 打包（会自动训练共享 256 项 LBG 包络码本）
+# 指定多个目录或文件，以 12:1 空间 VBR 打包（自动训练共享 256 项 LBG 包络码本）
 quaaudio bank ./voice ./sfx -o ./dist/voice_vbr.qaab --lossy --ratio 12
 ```
 
-当传入目录时，CLI 会递归扫描扩展名为 `wav`、`ogg`、`mp3`、`flac`、`aac`、`m4a`、`opus`、`qaa` 的文件并按字典序收集，以相对目录的路径作为 `track_key`（统一转换为 `/` 分隔符）。
+传入目录时，CLI 会递归收集扩展名为 `wav`、`ogg`、`mp3`、`flac`、`aac`、`m4a`、`opus`、`qaa` 的文件并按字典序排列，以相对目录路径作为 `track_key`（分隔符统一为 `/`）。
 
 ### `extract`：从 `.qaab` 提取指定音轨
 
@@ -78,4 +76,4 @@ quaaudio extract ./dist/audio.qaab "ch01/001.wav" -o ./out/001.wav
 quaaudio info ./dist/audio.qaab
 ```
 
-对于 `.qaa` 文件，输出版本号、模式、声道数、采样率、位深、总采样数、被省略的首尾静音采样数与编码体积；对于 `.qaab` 固实包，列出包内全部音轨的 `key`、编码模式、采样率、声道数及所属 `solid_chunk_id`。
+对 `.qaa` 文件输出版本号、模式、声道数、采样率、位深、总采样数、被省略的首尾静音采样数与编码体积；对 `.qaab` 固实包列出内部全部音轨的 `key`、编码模式、采样率、声道数及所属 `solid_chunk_id`。

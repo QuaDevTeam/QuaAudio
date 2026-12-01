@@ -5,11 +5,11 @@ image: "/brand/quaaudio.png"
 order: 3
 ---
 
-`@quajs/quaaudio/quack` 让 QuaEngine 的资源打包管线 **Quack**（`@quajs/quack`）可以在不改动任何剧本（`.qs`）或游戏代码音频路径的前提下，自动完成音频转码、跨音轨固实压缩与分片存储。
+`@quajs/quaaudio/quack` 将 QuaAudio 接入 QuaEngine 的资源打包工具 Quack（`@quajs/quack`），无需改动剧本（`.qs`）或代码中的音频路径，即可在构建期完成转码、跨音轨固实压缩与分片。
 
 ## 在 `@quajs/quack` 中启用
 
-在项目的 `quack.config.ts` 中直接启用 `solidAudio`：
+在项目的 `quack.config.ts` 中开启 `solidAudio`：
 
 ```ts
 import { defineConfig } from '@quajs/quack'
@@ -25,23 +25,23 @@ export default defineConfig({
 })
 ```
 
-## 延迟感知的双路径分流策略
+## 音轨分流与固实分片
 
-直接调用 `packAudioAssetsIntoSolidBank(assets, options)`（也是 Quack 内置管线使用的入口）时，它会依据每条音频的时长自动执行差异化打包：
+`packAudioAssetsIntoSolidBank(assets, options)`（Quack 内置管线使用的入口）按音频时长将资源分流处理：
 
-1. **长音轨（`duration >= streamThresholdSeconds`，默认 `15` 秒，如 BGM）**：
+1. 长音轨（`duration >= streamThresholdSeconds`，默认 `15` 秒，如 BGM）：
    - 独立编码为单轨 `.qaa`（`mimeType = 'audio/x-quaaudio'`），保持原逻辑路径不变；
-   - 运行时配合 `QaaStreamDecoder` 做到 `O(1)` 内存流式播放与秒级跳转，避免为了播一首 BGM 而解压整片固实块。
-2. **中短音轨（`< 15` 秒，如角色语音与 UI/场景 SFX）**：
-   - 按 `(locale, directory, relativePath)` 排序，使同一角色或同一场景目录的台词天然聚合；
-   - 按 `maxBankRawBytes`（默认 `8 MiB` 原始 PCM，落盘约 `500 KiB – 1.2 MiB`）自动切分为多个 `.qaab` 分片：`data/__quaaudio__/solid.qaab`、`data/__quaaudio__/solid.0001.qaab`……；
-   - 原音频条目路径保留不变（例如 `audio/voice/ch01/001.ogg`），但内容替换为紧凑的 **`QAAR` 引用桩**（`mimeType = 'audio/x-quaaudio-ref'`），指向所属 `.qaab` 分片与 `trackKey`（格式为 `${localePrefix}:${relativePath}`）。
+   - 运行时通过 `QaaStreamDecoder` 按簇流式播放与定位，避免整块解压带来的峰值内存。
+2. 中短音轨（`< 15` 秒，如角色语音与音效）：
+   - 按 `(locale, directory, relativePath)` 排序，使同一角色或场景的台词集中排布；
+   - 按 `maxBankRawBytes`（默认 `8 MiB` 原始 PCM，落盘约 `500 KiB – 1.2 MiB`）切分为多个 `.qaab` 分片：`data/__quaaudio__/solid.qaab`、`data/__quaaudio__/solid.0001.qaab` 等；
+   - 原音频路径保留不变（例如 `audio/voice/ch01/001.ogg`），内容替换为紧凑的 `QAAR` 引用桩（`mimeType = 'audio/x-quaaudio-ref'`），指向所属 `.qaab` 分片与 `trackKey`（格式为 `${localePrefix}:${relativePath}`）。
 
-> **提示：** 可将 `streamThresholdSeconds` 设为 `0` 或 `Infinity`，强制将全部音轨统一压入 `.qaab` 分片；或设置 `solidBank: false` 让所有音轨走独立 `.qaa`。
+将 `streamThresholdSeconds` 设为 `0` 或 `Infinity` 可强制将全部音轨统一压入 `.qaab` 分片；设置 `solidBank: false` 则全部输出为独立 `.qaa`。
 
 ## `QuaAudioPlugin` 单资产插件
 
-如果你的构建流使用自定义资产插件列表（`QuackConfig.plugins`）且只需逐个资产单独转码为 `.qaa`，可以直接挂载 `QuaAudioPlugin`：
+若构建流使用自定义资产插件列表（`QuackConfig.plugins`）且只需逐个资产单独转码为 `.qaa`，可直接挂载 `QuaAudioPlugin`：
 
 ```ts
 import { QuaAudioPlugin } from '@quajs/quaaudio/quack'
@@ -53,10 +53,10 @@ const plugin = new QuaAudioPlugin({
 })
 ```
 
-## 源格式自动解码与 `ffmpeg` 兜底
+## 源格式解码与 `ffmpeg` 回退
 
-`packAudioAssetsIntoSolidBank`、`QuaAudioPlugin` 与 `transcodeAudioBufferToQaa` 原生内置支持 WAV（零外部进程）与已有 `.qaa` 重打包；当输入为 `.ogg`、`.opus`、`.mp3`、`.flac`、`.aac` 或 `.m4a` 等格式时，会自动调用 `ffmpeg` 解码为 24-bit 无损 `pcm_s24le` WAV 再进入 Cleanroom 编码器：
+`packAudioAssetsIntoSolidBank`、`QuaAudioPlugin` 与 `transcodeAudioBufferToQaa` 原生支持 WAV（无外部进程）与已有 `.qaa` 重打包；输入为 `.ogg`、`.opus`、`.mp3`、`.flac`、`.aac` 或 `.m4a` 时，会调用 `ffmpeg` 解码为 24-bit 无损 `pcm_s24le` WAV 后再编码：
 
-- 优先通过内存管道（`pipe:0` -> `pipe:1`）零磁盘 I/O 解码；
-- 当遇到需要随机 seek 才能读取容器头的格式（如 `.m4a`）时，自动回退至临时目录转码并在完成后清理；
-- 可通过 `ffmpegBinary` 指定自定义的 `ffmpeg` 可执行路径；若传入模拟占位音频测试，可将 `allowPassthroughOnDecodeError: true` 开启透传。
+- 优先通过内存管道（`pipe:0` -> `pipe:1`）解码，减少磁盘 I/O；
+- 遇到需要随机 seek 读取容器头的格式（如 `.m4a`）时，自动回退至临时文件转码并在完成后清理；
+- 可通过 `ffmpegBinary` 指定自定义的 `ffmpeg` 可执行路径；测试中使用占位音频字节时，可开启 `allowPassthroughOnDecodeError: true` 原样透传。

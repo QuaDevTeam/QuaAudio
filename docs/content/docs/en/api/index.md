@@ -6,12 +6,7 @@ image: "/brand/quaaudio.png"
 order: 8
 ---
 
-This section documents every public function, type, struct, and enum exposed by the `@quajs/quaaudio` npm package and the `quaaudio` Rust crate.
-
-## Reference pages
-
-- [**TypeScript / WASM API Reference**](/docs/en/api/typescript) — Every export across `@quajs/quaaudio`, `./web-audio`, `./assets`, `./quack`, and `./header`.
-- [**Rust API Reference**](/docs/en/api/rust) — Every public module, struct, enum, and function in the `quaaudio` crate.
+Jump directly to full signatures and types: [TypeScript / WASM API Reference](/docs/en/api/typescript), [Rust API Reference](/docs/en/api/rust).
 
 ## Package & crate summary
 
