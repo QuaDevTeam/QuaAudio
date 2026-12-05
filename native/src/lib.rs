@@ -10,6 +10,8 @@ pub mod entropy;
 pub mod format;
 pub mod lossless;
 pub mod lossy;
+pub(crate) mod parallel;
+pub mod simd;
 pub mod stream;
 pub mod wasm_ffi;
 pub mod wav;
@@ -34,9 +36,9 @@ pub fn pcm_i32_to_f32(pcm: &[i32], precision: SamplePrecision) -> Vec<f32> {
         SamplePrecision::Int16 => 1.0 / 32768.0,
         SamplePrecision::Int24 | SamplePrecision::Float32 => 1.0 / 8_388_608.0,
     };
-    pcm.iter()
-        .map(|&s| (s as f32 * scale).clamp(-1.0, 1.0))
-        .collect()
+    let mut out = vec![0.0f32; pcm.len()];
+    simd::pcm_i32_to_f32_into(pcm, scale, &mut out);
+    out
 }
 
 /// Unified `.qaa` decoder returning normalized `f32` PCM (plus exact `i32` PCM when `Lossless`).

@@ -119,6 +119,27 @@ function readLastDecodedAudio(wasm: QuaAudioWasmExports): DecodedQuaAudio {
   if (channels === 1) {
     channelData[0]!.set(interleavedF32.subarray(0, totalSamples))
   }
+  else if (channels === 2) {
+    const left = channelData[0]!
+    const right = channelData[1]!
+    let i = 0
+    for (; i + 3 < totalSamples; i += 4) {
+      const b = i << 1
+      left[i] = interleavedF32[b]!
+      right[i] = interleavedF32[b + 1]!
+      left[i + 1] = interleavedF32[b + 2]!
+      right[i + 1] = interleavedF32[b + 3]!
+      left[i + 2] = interleavedF32[b + 4]!
+      right[i + 2] = interleavedF32[b + 5]!
+      left[i + 3] = interleavedF32[b + 6]!
+      right[i + 3] = interleavedF32[b + 7]!
+    }
+    for (; i < totalSamples; i++) {
+      const b = i << 1
+      left[i] = interleavedF32[b]!
+      right[i] = interleavedF32[b + 1]!
+    }
+  }
   else {
     for (let i = 0; i < totalSamples; i++) {
       const base = i * channels

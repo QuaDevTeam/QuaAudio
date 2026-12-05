@@ -16,6 +16,13 @@ const wasmOutPath = join(
 const generatedTsPath = join(rootDir, 'src', 'wasm-binary.generated.ts')
 
 function runCargoWasmBuild() {
+  const enableSimd = process.env.QUAAUDIO_WASM_SIMD !== '0'
+  const baseRustflags = enableSimd
+    ? '-C strip=symbols -C target-feature=+simd128'
+    : '-C strip=symbols'
+  const rustflags = process.env.RUSTFLAGS
+    ? `${process.env.RUSTFLAGS} ${baseRustflags}`
+    : baseRustflags
   const cargoArgs = [
     'build',
     '--manifest-path',
@@ -34,7 +41,7 @@ function runCargoWasmBuild() {
       env: {
         ...process.env,
         RUSTC: rustupRustc,
-        RUSTFLAGS: '-C strip=symbols',
+        RUSTFLAGS: rustflags,
       },
     })
   }
@@ -44,7 +51,7 @@ function runCargoWasmBuild() {
       stdio: 'inherit',
       env: {
         ...process.env,
-        RUSTFLAGS: '-C strip=symbols',
+        RUSTFLAGS: rustflags,
       },
     })
   }

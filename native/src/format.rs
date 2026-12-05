@@ -313,31 +313,15 @@ pub fn is_qaar(bytes: &[u8]) -> bool {
 }
 
 /// Cleanroom IEEE 802.3 CRC-32 checksum for fast lossless PCM verification.
+#[inline]
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crate::simd::crc32_fast(bytes)
 }
 
 /// Deterministic CRC-32 over i32 PCM samples (little-endian 4 bytes per sample).
+#[inline]
 pub fn crc32_i32_samples(samples: &[i32]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &s in samples {
-        for b in s.to_le_bytes() {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-    }
-    !crc
+    crate::simd::crc32_i32_fast(samples)
 }
 
 /// ZigZag signed-to-unsigned bijection: `0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, 2 -> 4, ...`
@@ -413,11 +397,43 @@ impl BitWriter {
         };
         self.acc |= ((value as u64) & mask) << self.bits;
         self.bits += count;
-        while self.bits >= 8 {
-            self.bytes.push(self.acc as u8);
-            self.acc >>= 8;
-            self.bits -= 8;
+        if self.bits >= 32 {
+            self.bytes
+                .extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.bits -= 32;
         }
+    }
+
+    /// Fast bulk writer for Rice remainders: hoists bit accumulator into local registers and
+    /// flushes 32-bit words directly into reserved buffer space.
+    #[inline]
+    pub(crate) fn write_rice_remainders(&mut self, values: &[u32], shift: u32) {
+        debug_assert!(shift > 0 && shift <= 24);
+        let mask = (1u64 << shift) - 1;
+        let max_bytes = ((values.len() * (shift as usize) + 63) >> 3) + 8;
+        self.bytes.reserve(max_bytes);
+        let mut acc = self.acc;
+        let mut bits = self.bits;
+        let mut out_len = self.bytes.len();
+        let ptr = self.bytes.as_mut_ptr();
+        unsafe {
+            for &v in values {
+                acc |= ((v as u64) & mask) << bits;
+                bits += shift;
+                if bits >= 32 {
+                    ptr.add(out_len)
+                        .cast::<u32>()
+                        .write_unaligned((acc as u32).to_le());
+                    out_len += 4;
+                    acc >>= 32;
+                    bits -= 32;
+                }
+            }
+            self.bytes.set_len(out_len);
+        }
+        self.acc = acc;
+        self.bits = bits;
     }
 
     #[inline]
@@ -426,6 +442,11 @@ impl BitWriter {
     }
 
     pub fn finish(mut self) -> Vec<u8> {
+        while self.bits >= 8 {
+            self.bytes.push(self.acc as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
         if self.bits > 0 {
             self.bytes.push(self.acc as u8);
             self.acc = 0;
@@ -437,10 +458,10 @@ impl BitWriter {
 
 /// Matching little-endian bit reader.
 pub struct BitReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    acc: u64,
-    bits: u32,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) pos: usize,
+    pub(crate) acc: u64,
+    pub(crate) bits: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -459,15 +480,34 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         debug_assert!(count <= 32);
-        while self.bits < count {
-            if self.pos >= self.bytes.len() {
-                return Err(QuaAudioError::CorruptedStream(
-                    "unexpected EOF in bitstream".into(),
-                ));
+        if self.bits < count {
+            if self.pos + 8 <= self.bytes.len() {
+                let w =
+                    unsafe { self.bytes.as_ptr().add(self.pos).cast::<u64>().read_unaligned() }
+                        .to_le();
+                self.acc |= w << self.bits;
+                let adv = (63 - self.bits) >> 3;
+                self.pos += adv as usize;
+                self.bits += adv << 3;
+            } else if self.pos + 4 <= self.bytes.len() {
+                let w =
+                    unsafe { self.bytes.as_ptr().add(self.pos).cast::<u32>().read_unaligned() }
+                        .to_le();
+                self.acc |= (w as u64) << self.bits;
+                self.pos += 4;
+                self.bits += 32;
+            } else {
+                while self.bits < count {
+                    if self.pos >= self.bytes.len() {
+                        return Err(QuaAudioError::CorruptedStream(
+                            "unexpected EOF in bitstream".into(),
+                        ));
+                    }
+                    self.acc |= (self.bytes[self.pos] as u64) << self.bits;
+                    self.pos += 1;
+                    self.bits += 8;
+                }
             }
-            self.acc |= (self.bytes[self.pos] as u64) << self.bits;
-            self.pos += 1;
-            self.bits += 8;
         }
         let mask = if count == 32 {
             u64::MAX

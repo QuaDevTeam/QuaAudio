@@ -17,11 +17,15 @@
 //!    and Base-5 Triplets.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use crate::dsp::psycho::{LONG_BAND_EDGES, NUM_BANDS};
 use crate::dsp::spatial::{lossless_ms_forward, lossless_ms_inverse};
 use crate::dsp::transform::{int_mdct_cluster_forward, int_mdct_cluster_inverse};
-use crate::entropy::lz_solid::{solid_compress_multistream, solid_decompress_multistream};
+use crate::entropy::lz_solid::{
+    estimate_multistream_entropy_bytes, solid_compress, solid_compress_multistream,
+    solid_compress_multistream_cost_fast, solid_decompress_multistream,
+};
 use crate::entropy::rans::{
     optimal_rice_k, pack_base3_quintets, pack_base5_triplets, split_rice_band,
     unpack_base3_quintets, unpack_base5_triplets, unsplit_rice_band,
@@ -30,6 +34,12 @@ use crate::format::{
     crc32_i32_samples, read_varint, write_varint, zigzag_decode, zigzag_encode, BitReader,
     BitWriter, ClusterEntry, CodecMode, QaaHeader, QuaAudioError, SamplePrecision,
     DEFAULT_CLUSTER_FRAMES, FORMAT_VERSION, FRAME_SAMPLES, SHORT_BLOCKS_PER_FRAME, SHORT_SAMPLES,
+};
+use crate::parallel::{par_collect, par_for, par_join3};
+use crate::simd::{
+    ar2_l1_norm_q7_simd, autocorr_lpc8_f64, band_ar2_stats_f64_simd, deinterleave_stereo_i32,
+    dot_and_den_i32_simd, interleave_stereo_i32, lpc8_decode_block_simd, lpc8_dot_i32,
+    lpc8_encode_block_simd, sad_i32_diff, sad_i32_sum, scaled_l1_norm_q6_simd,
 };
 
 const CLUSTER_FLAG_ALL_ZERO: u32 = 0x01;
@@ -59,8 +69,12 @@ struct CandStreams {
 }
 
 impl CandStreams {
+    fn entropy_estimate(&self) -> usize {
+        estimate_multistream_entropy_bytes(&[&self.meta, &self.quot, &self.micro]) + self.rem.len()
+    }
+
     fn compressed_cost(&self) -> usize {
-        solid_compress_multistream(&[&self.meta, &self.quot, &self.micro], 16_384).len()
+        solid_compress_multistream_cost_fast(&[&self.meta, &self.quot, &self.micro], 16_384)
             + self.rem.len()
     }
 }
@@ -133,20 +147,206 @@ pub fn encode_lossless_qaa(
         (active_len + cluster_samples - 1) / cluster_samples
     };
 
-    let mut entries = Vec::with_capacity(num_clusters);
-    let mut payloads = Vec::with_capacity(num_clusters);
-
     let active_pcm = &interleaved_pcm[lead * ch..(lead + active_len) * ch];
-    for c_idx in 0..num_clusters {
+    let window = if solid_clusters { 262_144 } else { 4096 };
+
+    // 1. Deinterleave & M/S lift every cluster into prepared channel buffers (fast, parallel over clusters)
+    struct PrepCluster {
+        s_off: usize,
+        s_cnt: usize,
+        flags: u32,
+        chans: Vec<PreparedChannel>,
+    }
+
+    let prep_clusters: Vec<PrepCluster> = par_collect(num_clusters, |c_idx| {
         let s_off = c_idx * cluster_samples;
         let s_cnt = (active_len - s_off).min(cluster_samples);
         let slice = &active_pcm[s_off * ch..(s_off + s_cnt) * ch];
-        let (flags, payload) = encode_lossless_cluster(slice, ch, s_cnt, solid_clusters);
-        entries.push(ClusterEntry {
-            sample_offset: (lead + s_off) as u64,
-            sample_count: s_cnt as u32,
-            compressed_size: payload.len() as u32,
+        let (flags, chans_raw) = prepare_cluster_channels(slice, ch, s_cnt);
+        let chans = chans_raw
+            .into_iter()
+            .map(|c| prepare_channel_work(&c))
+            .collect();
+        PrepCluster {
+            s_off,
+            s_cnt,
             flags,
+            chans,
+        }
+    });
+
+    // 2. Flatten ALL (cluster, channel, candidate_mode) tasks into a single parallel fan-out
+    //    so even short 4s stereo audio saturates multi-core CPUs cleanly with deterministic results!
+    #[derive(Clone, Copy)]
+    struct CandJob {
+        c_idx: usize,
+        ch_idx: usize,
+        mode: u8,
+    }
+    let mut cand_jobs = Vec::with_capacity(num_clusters * ch * 3);
+    for (c_idx, pc) in prep_clusters.iter().enumerate() {
+        if (pc.flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
+            continue;
+        }
+        for (ch_idx, pch) in pc.chans.iter().enumerate() {
+            if let PreparedChannel::Active { c1_q6, c2_q6, .. } = pch {
+                cand_jobs.push(CandJob {
+                    c_idx,
+                    ch_idx,
+                    mode: CH_MODE_SPECTRAL,
+                });
+                if *c1_q6 != 0 || *c2_q6 != 0 {
+                    cand_jobs.push(CandJob {
+                        c_idx,
+                        ch_idx,
+                        mode: CH_MODE_PREEMPH_SPECTRAL,
+                    });
+                }
+                cand_jobs.push(CandJob {
+                    c_idx,
+                    ch_idx,
+                    mode: CH_MODE_WAVE_DELTA,
+                });
+            }
+        }
+    }
+
+    let cand_results: Vec<(CandStreams, usize)> = par_collect(cand_jobs.len(), |j| {
+        let job = cand_jobs[j];
+        let pch = &prep_clusters[job.c_idx].chans[job.ch_idx];
+        let cs = run_channel_candidate(pch, job.mode);
+        let est = cs.entropy_estimate();
+        (cs, est)
+    });
+
+    // Group candidate results back per (cluster, channel) and run fast LZ77 tie-breakers in parallel
+    let mut grouped: Vec<Vec<Vec<(u8, CandStreams, usize)>>> = prep_clusters
+        .iter()
+        .map(|pc| (0..pc.chans.len()).map(|_| Vec::with_capacity(3)).collect())
+        .collect();
+    for (job, (cs, est)) in cand_jobs.into_iter().zip(cand_results.into_iter()) {
+        grouped[job.c_idx][job.ch_idx].push((job.mode, cs, est));
+    }
+
+    // Collect contenders needing LZ77 tie-breaking
+    let mut tie_indices: Vec<(usize, usize, usize)> = Vec::new();
+    for (c_idx, pc_groups) in grouped.iter_mut().enumerate() {
+        for (ch_idx, cands) in pc_groups.iter_mut().enumerate() {
+            if cands.len() <= 1 {
+                continue;
+            }
+            let min_est = cands.iter().map(|x| x.2).min().unwrap_or(0);
+            let thresh = min_est + (min_est * 14) / 100 + 64;
+            cands.retain(|x| x.2 <= thresh);
+            if cands.len() > 1 {
+                for k in 0..cands.len() {
+                    tie_indices.push((c_idx, ch_idx, k));
+                }
+            }
+        }
+    }
+
+    let tie_costs: Vec<usize> = par_collect(tie_indices.len(), |i| {
+        let (c_idx, ch_idx, k) = tie_indices[i];
+        grouped[c_idx][ch_idx][k].1.compressed_cost()
+    });
+    for ((c_idx, ch_idx, k), cost) in tie_indices.into_iter().zip(tie_costs.into_iter()) {
+        grouped[c_idx][ch_idx][k].2 = cost;
+    }
+
+    // Assemble LosslessClusterParts per cluster
+    let mut cluster_parts: Vec<LosslessClusterParts> = Vec::with_capacity(num_clusters);
+    for (c_idx, pc) in prep_clusters.iter().enumerate() {
+        let mut parts = LosslessClusterParts {
+            flags: pc.flags,
+            ..Default::default()
+        };
+        if (pc.flags & CLUSTER_FLAG_ALL_ZERO) == 0 {
+            for (ch_idx, pch) in pc.chans.iter().enumerate() {
+                match pch {
+                    PreparedChannel::Zero => {
+                        parts.meta.push(CH_MODE_ZERO);
+                    }
+                    PreparedChannel::Constant(v) => {
+                        parts.meta.push(CH_MODE_CONSTANT);
+                        write_varint(&mut parts.meta, zigzag_encode(*v) as u64);
+                    }
+                    PreparedChannel::Active { .. } => {
+                        let cands = std::mem::take(&mut grouped[c_idx][ch_idx]);
+                        let mut iter = cands.into_iter();
+                        let (mut best_m, mut best_c, mut best_cost) = iter.next().unwrap();
+                        for (m, c, cost) in iter {
+                            if cost < best_cost {
+                                best_cost = cost;
+                                best_m = m;
+                                best_c = c;
+                            }
+                        }
+                        parts.meta.push(best_m);
+                        write_varint(&mut parts.meta, best_c.rem.len() as u64);
+                        parts.meta.extend_from_slice(&best_c.meta);
+                        parts.quot.extend_from_slice(&best_c.quot);
+                        parts.micro.extend_from_slice(&best_c.micro);
+                        parts.rem.extend_from_slice(&best_c.rem);
+                    }
+                }
+            }
+        }
+        cluster_parts.push(parts);
+    }
+
+    // 3. Compress ALL (cluster, sub_stream) across ALL clusters in ONE parallel fan-out!
+    let mut comp_jobs: Vec<(usize, u8)> = Vec::with_capacity(num_clusters * 3);
+    for (c_idx, parts) in cluster_parts.iter().enumerate() {
+        if (parts.flags & CLUSTER_FLAG_ALL_ZERO) == 0 {
+            comp_jobs.push((c_idx, 0));
+            comp_jobs.push((c_idx, 1));
+            comp_jobs.push((c_idx, 2));
+        }
+    }
+    let comp_results: Vec<Vec<u8>> = par_collect(comp_jobs.len(), |j| {
+        let (c_idx, stream_id) = comp_jobs[j];
+        let parts = &cluster_parts[c_idx];
+        let src: &[u8] = match stream_id {
+            0 => &parts.meta,
+            1 => &parts.quot,
+            _ => &parts.micro,
+        };
+        solid_compress(src, window)
+    });
+
+    let mut comp_per_cluster: Vec<[Vec<u8>; 3]> = (0..num_clusters)
+        .map(|_| [Vec::new(), Vec::new(), Vec::new()])
+        .collect();
+    for ((c_idx, sid), bytes) in comp_jobs.into_iter().zip(comp_results.into_iter()) {
+        comp_per_cluster[c_idx][sid as usize] = bytes;
+    }
+
+    let mut entries = Vec::with_capacity(num_clusters);
+    let mut payloads = Vec::with_capacity(num_clusters);
+    for c_idx in 0..num_clusters {
+        let pc = &prep_clusters[c_idx];
+        let parts = &cluster_parts[c_idx];
+        let payload = if (parts.flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
+            Vec::new()
+        } else {
+            let [c0, c1, c2] = &comp_per_cluster[c_idx];
+            let comp_len = 1 + c0.len() + c1.len() + c2.len();
+            let mut p = Vec::with_capacity(comp_len + parts.rem.len() + 12);
+            write_varint(&mut p, comp_len as u64);
+            write_varint(&mut p, 3);
+            p.extend_from_slice(c0);
+            p.extend_from_slice(c1);
+            p.extend_from_slice(c2);
+            write_varint(&mut p, parts.rem.len() as u64);
+            p.extend_from_slice(&parts.rem);
+            p
+        };
+        entries.push(ClusterEntry {
+            sample_offset: (lead + pc.s_off) as u64,
+            sample_count: pc.s_cnt as u32,
+            compressed_size: payload.len() as u32,
+            flags: parts.flags,
         });
         payloads.push(payload);
     }
@@ -166,31 +366,35 @@ pub fn encode_lossless_qaa(
     Ok(out)
 }
 
-/// Encode a single cluster into separated `(meta, quot, micro, rem)` sub-streams so `.qaab`
-/// solid banks can concatenate homogeneous streams across tracks before solid compression.
-pub(crate) fn encode_lossless_cluster_parts(
+fn prepare_cluster_channels(
     interleaved_slice: &[i32],
     ch: usize,
     sample_count: usize,
-) -> LosslessClusterParts {
+) -> (u32, Vec<Vec<i32>>) {
     let mut chans = vec![vec![0i32; sample_count]; ch];
-    let mut any_nonzero = false;
-    for i in 0..sample_count {
-        let base = i * ch;
-        for c in 0..ch {
-            let v = interleaved_slice[base + c];
-            if v != 0 {
-                any_nonzero = true;
+    let any_nonzero = if ch == 2 {
+        let (c0, c1) = chans.split_at_mut(1);
+        deinterleave_stereo_i32(interleaved_slice, &mut c0[0], &mut c1[0])
+    } else if ch == 1 {
+        chans[0].copy_from_slice(interleaved_slice);
+        chans[0].iter().any(|&v| v != 0)
+    } else {
+        let mut nz = false;
+        for i in 0..sample_count {
+            let base = i * ch;
+            for c in 0..ch {
+                let v = interleaved_slice[base + c];
+                if v != 0 {
+                    nz = true;
+                }
+                chans[c][i] = v;
             }
-            chans[c][i] = v;
         }
-    }
+        nz
+    };
 
     if !any_nonzero {
-        return LosslessClusterParts {
-            flags: CLUSTER_FLAG_ALL_ZERO,
-            ..Default::default()
-        };
+        return (CLUSTER_FLAG_ALL_ZERO, Vec::new());
     }
 
     let mut flags = 0u32;
@@ -218,51 +422,31 @@ pub(crate) fn encode_lossless_cluster_parts(
         }
     }
 
-    let mut parts = LosslessClusterParts {
-        flags,
-        ..Default::default()
-    };
-    for chan in &chans {
-        encode_channel_cluster(chan, &mut parts);
-    }
-    parts
+    (flags, chans)
 }
 
-fn encode_lossless_cluster(
-    interleaved_slice: &[i32],
-    ch: usize,
-    sample_count: usize,
-    solid_clusters: bool,
-) -> (u32, Vec<u8>) {
-    let parts = encode_lossless_cluster_parts(interleaved_slice, ch, sample_count);
-    if (parts.flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
-        return (parts.flags, Vec::new());
-    }
-    let window = if solid_clusters { 262_144 } else { 4096 };
-    let comp_streams =
-        solid_compress_multistream(&[&parts.meta, &parts.quot, &parts.micro], window);
-    let mut payload = Vec::with_capacity(comp_streams.len() + parts.rem.len() + 10);
-    write_varint(&mut payload, comp_streams.len() as u64);
-    payload.extend_from_slice(&comp_streams);
-    write_varint(&mut payload, parts.rem.len() as u64);
-    payload.extend_from_slice(&parts.rem);
-    (parts.flags, payload)
+enum PreparedChannel {
+    Zero,
+    Constant(i32),
+    Active {
+        n: usize,
+        lsb_shift: u8,
+        c1_q6: i32,
+        c2_q6: i32,
+        work: Vec<i32>,
+    },
 }
 
-fn encode_channel_cluster(chan: &[i32], out_parts: &mut LosslessClusterParts) {
+fn prepare_channel_work(chan: &[i32]) -> PreparedChannel {
     let n = chan.len();
     if chan.iter().all(|&x| x == 0) {
-        out_parts.meta.push(CH_MODE_ZERO);
-        return;
+        return PreparedChannel::Zero;
     }
     let first = chan[0];
     if chan.iter().all(|&x| x == first) {
-        out_parts.meta.push(CH_MODE_CONSTANT);
-        write_varint(&mut out_parts.meta, zigzag_encode(first) as u64);
-        return;
+        return PreparedChannel::Constant(first);
     }
 
-    // Detect wasted LSB shift across all non-zero samples in channel cluster
     let mut or_bits = 0u32;
     for &v in chan {
         or_bits |= v.unsigned_abs();
@@ -284,7 +468,6 @@ fn encode_channel_cluster(chan: &[i32], out_parts: &mut LosslessClusterParts) {
         }
     }
 
-    // Estimate 2-tap Q6 pre-emphasis coefficients for spectral flattening
     let (mut c1_q6, mut c2_q6) = (0i32, 0i32);
     {
         let mut r0 = 0.0f64;
@@ -309,55 +492,192 @@ fn encode_channel_cluster(chan: &[i32], out_parts: &mut LosslessClusterParts) {
         }
     }
 
-    // Candidate A: Direct Spectral IntMDCT
-    let mut cand_a = CandStreams::default();
-    cand_a.meta.push(lsb_shift);
-    encode_spectral_frames_payload(&work, &mut cand_a);
-    let mut best_mode = CH_MODE_SPECTRAL;
-    let mut best_cost = cand_a.compressed_cost();
-    let mut best_cand = cand_a;
+    PreparedChannel::Active {
+        n,
+        lsb_shift,
+        c1_q6,
+        c2_q6,
+        work,
+    }
+}
 
-    // Candidate B: Reversible 2-Tap Pre-Emphasized IntMDCT
-    if c1_q6 != 0 || c2_q6 != 0 {
-        let mut pre_work = vec![0i32; padded_len];
-        let mut x1 = 0i64;
-        let mut x2 = 0i64;
-        for i in 0..n {
-            let cur = work[i] as i64;
-            let pred = ((c1_q6 as i64) * x1 + (c2_q6 as i64) * x2 + 32) >> 6;
-            pre_work[i] = (cur - pred) as i32;
-            x2 = x1;
-            x1 = cur;
+fn run_channel_candidate(pch: &PreparedChannel, mode: u8) -> CandStreams {
+    let PreparedChannel::Active {
+        n,
+        lsb_shift,
+        c1_q6,
+        c2_q6,
+        work,
+    } = pch
+    else {
+        return CandStreams::default();
+    };
+    let mut cand = CandStreams::default();
+    cand.meta.push(*lsb_shift);
+    match mode {
+        CH_MODE_SPECTRAL => {
+            encode_spectral_frames_payload(work, &mut cand);
         }
-        let mut cand_b = CandStreams::default();
-        cand_b.meta.push(lsb_shift);
-        cand_b.meta.push(zigzag_encode(c1_q6) as u8);
-        cand_b.meta.push(zigzag_encode(c2_q6) as u8);
-        encode_spectral_frames_payload(&pre_work, &mut cand_b);
-        let cost_b = cand_b.compressed_cost();
-        if cost_b < best_cost {
-            best_mode = CH_MODE_PREEMPH_SPECTRAL;
-            best_cost = cost_b;
-            best_cand = cand_b;
+        CH_MODE_PREEMPH_SPECTRAL => {
+            let mut pre_work = vec![0i32; work.len()];
+            let mut x1 = 0i64;
+            let mut x2 = 0i64;
+            let c1 = *c1_q6 as i64;
+            let c2 = *c2_q6 as i64;
+            for i in 0..*n {
+                let cur = work[i] as i64;
+                let pred = (c1 * x1 + c2 * x2 + 32) >> 6;
+                pre_work[i] = (cur - pred) as i32;
+                x2 = x1;
+                x1 = cur;
+            }
+            cand.meta.push(zigzag_encode(*c1_q6) as u8);
+            cand.meta.push(zigzag_encode(*c2_q6) as u8);
+            encode_spectral_frames_payload(&pre_work, &mut cand);
+        }
+        _ => {
+            encode_wave_delta_channel(&work[..*n], &mut cand);
         }
     }
+    cand
+}
 
-    // Candidate C: Time-domain adaptive Order-8 Integer Levinson-Durbin LPC + Rice/Micro coder
-    let mut cand_c = CandStreams::default();
-    cand_c.meta.push(lsb_shift);
-    encode_wave_delta_channel(&work[..n], &mut cand_c);
-    let cost_c = cand_c.compressed_cost();
-    if cost_c < best_cost {
-        best_mode = CH_MODE_WAVE_DELTA;
-        best_cand = cand_c;
+/// Encode a single cluster into separated `(meta, quot, micro, rem)` sub-streams so `.qaab`
+/// solid banks can concatenate homogeneous streams across tracks before solid compression.
+pub(crate) fn encode_lossless_cluster_parts(
+    interleaved_slice: &[i32],
+    ch: usize,
+    sample_count: usize,
+) -> LosslessClusterParts {
+    let (flags, chans) = prepare_cluster_channels(interleaved_slice, ch, sample_count);
+    if (flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
+        return LosslessClusterParts {
+            flags: CLUSTER_FLAG_ALL_ZERO,
+            ..Default::default()
+        };
     }
 
-    out_parts.meta.push(best_mode);
-    write_varint(&mut out_parts.meta, best_cand.rem.len() as u64);
-    out_parts.meta.extend_from_slice(&best_cand.meta);
-    out_parts.quot.extend_from_slice(&best_cand.quot);
-    out_parts.micro.extend_from_slice(&best_cand.micro);
-    out_parts.rem.extend_from_slice(&best_cand.rem);
+    let mut parts = LosslessClusterParts {
+        flags,
+        ..Default::default()
+    };
+    if chans.len() == 1 {
+        encode_channel_cluster(&chans[0], &mut parts);
+    } else {
+        let per_ch: Vec<LosslessClusterParts> = par_collect(chans.len(), |c| {
+            let mut p = LosslessClusterParts::default();
+            encode_channel_cluster(&chans[c], &mut p);
+            p
+        });
+        for p in per_ch {
+            parts.meta.extend_from_slice(&p.meta);
+            parts.quot.extend_from_slice(&p.quot);
+            parts.micro.extend_from_slice(&p.micro);
+            parts.rem.extend_from_slice(&p.rem);
+        }
+    }
+    parts
+}
+
+#[allow(dead_code)]
+fn encode_lossless_cluster(
+    interleaved_slice: &[i32],
+    ch: usize,
+    sample_count: usize,
+    solid_clusters: bool,
+) -> (u32, Vec<u8>) {
+    let parts = encode_lossless_cluster_parts(interleaved_slice, ch, sample_count);
+    if (parts.flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
+        return (parts.flags, Vec::new());
+    }
+    let window = if solid_clusters { 262_144 } else { 4096 };
+    let comp_streams =
+        solid_compress_multistream(&[&parts.meta, &parts.quot, &parts.micro], window);
+    let mut payload = Vec::with_capacity(comp_streams.len() + parts.rem.len() + 10);
+    write_varint(&mut payload, comp_streams.len() as u64);
+    payload.extend_from_slice(&comp_streams);
+    write_varint(&mut payload, parts.rem.len() as u64);
+    payload.extend_from_slice(&parts.rem);
+    (parts.flags, payload)
+}
+
+fn encode_channel_cluster(chan: &[i32], out_parts: &mut LosslessClusterParts) {
+    let pch = prepare_channel_work(chan);
+    match &pch {
+        PreparedChannel::Zero => {
+            out_parts.meta.push(CH_MODE_ZERO);
+            return;
+        }
+        PreparedChannel::Constant(first) => {
+            out_parts.meta.push(CH_MODE_CONSTANT);
+            write_varint(&mut out_parts.meta, zigzag_encode(*first) as u64);
+            return;
+        }
+        PreparedChannel::Active { c1_q6, c2_q6, .. } => {
+            let has_pre = *c1_q6 != 0 || *c2_q6 != 0;
+            let ((cand_a, est_a), cand_b_opt, (cand_c, est_c)) = par_join3(
+                || {
+                    let c = run_channel_candidate(&pch, CH_MODE_SPECTRAL);
+                    let e = c.entropy_estimate();
+                    (c, e)
+                },
+                || {
+                    if has_pre {
+                        let c = run_channel_candidate(&pch, CH_MODE_PREEMPH_SPECTRAL);
+                        let e = c.entropy_estimate();
+                        Some((c, e))
+                    } else {
+                        None
+                    }
+                },
+                || {
+                    let c = run_channel_candidate(&pch, CH_MODE_WAVE_DELTA);
+                    let e = c.entropy_estimate();
+                    (c, e)
+                },
+            );
+
+            let mut min_est = est_a.min(est_c);
+            if let Some((_, eb)) = &cand_b_opt {
+                min_est = min_est.min(*eb);
+            }
+            let thresh = min_est + (min_est * 14) / 100 + 64;
+            let mut contenders: Vec<(u8, CandStreams, usize)> = Vec::with_capacity(3);
+            if est_a <= thresh {
+                contenders.push((CH_MODE_SPECTRAL, cand_a, est_a));
+            }
+            if let Some((cb, eb)) = cand_b_opt {
+                if eb <= thresh {
+                    contenders.push((CH_MODE_PREEMPH_SPECTRAL, cb, eb));
+                }
+            }
+            if est_c <= thresh {
+                contenders.push((CH_MODE_WAVE_DELTA, cand_c, est_c));
+            }
+
+            let (best_mode, best_cand) = if contenders.len() == 1 {
+                let (m, c, _) = contenders.into_iter().next().unwrap();
+                (m, c)
+            } else {
+                let costs = par_collect(contenders.len(), |i| contenders[i].1.compressed_cost());
+                let mut best_idx = 0;
+                for i in 1..costs.len() {
+                    if costs[i] < costs[best_idx] {
+                        best_idx = i;
+                    }
+                }
+                let (m, c, _) = contenders.swap_remove(best_idx);
+                (m, c)
+            };
+
+            out_parts.meta.push(best_mode);
+            write_varint(&mut out_parts.meta, best_cand.rem.len() as u64);
+            out_parts.meta.extend_from_slice(&best_cand.meta);
+            out_parts.quot.extend_from_slice(&best_cand.quot);
+            out_parts.micro.extend_from_slice(&best_cand.micro);
+            out_parts.rem.extend_from_slice(&best_cand.rem);
+        }
+    }
 }
 
 /// Pure-integer backward-adaptive 2nd-order sinusoidal predictor across previous active frames.
@@ -386,13 +706,20 @@ fn predict_bin_backward_ar2(
     let hi = (k + 1).min(FRAME_SAMPLES - 1);
 
     let mut peak = 0u32;
-    for j in lo..=hi {
-        peak = peak
-            .max(prev1[j].unsigned_abs())
-            .max(prev2[j].unsigned_abs())
-            .max(prev3[j].unsigned_abs());
-        if active_run_len >= 4 {
-            peak = peak.max(prev4[j].unsigned_abs());
+    if active_run_len >= 4 {
+        for j in lo..=hi {
+            peak = peak
+                .max(prev1[j].unsigned_abs())
+                .max(prev2[j].unsigned_abs())
+                .max(prev3[j].unsigned_abs())
+                .max(prev4[j].unsigned_abs());
+        }
+    } else {
+        for j in lo..=hi {
+            peak = peak
+                .max(prev1[j].unsigned_abs())
+                .max(prev2[j].unsigned_abs())
+                .max(prev3[j].unsigned_abs());
         }
     }
     if peak == 0 {
@@ -402,30 +729,36 @@ fn predict_bin_backward_ar2(
     let bit_width = 32 - peak.leading_zeros();
     let shift = bit_width.saturating_sub(13);
 
-    let mut suu: i128 = 0;
-    let mut svv: i128 = 0;
-    let mut suv: i128 = 0;
-    let mut syu: i128 = 0;
-    let mut syv: i128 = 0;
+    // Since |y|, |u|, |v| <= 8192 (2^13), sums over <= 3 bins with weight <= 3 are <= 6.04e8 < 2^30.
+    // All products & det stay strictly within signed i64 (<= 7.42e17 < 9.22e18)!
+    let mut suu: i64 = 0;
+    let mut svv: i64 = 0;
+    let mut suv: i64 = 0;
+    let mut syu: i64 = 0;
+    let mut syv: i64 = 0;
 
-    for j in lo..=hi {
-        let y = (prev1[j] >> shift) as i128;
-        let u = (prev2[j] >> shift) as i128;
-        let v = (prev3[j] >> shift) as i128;
-        suu += u * u * 2;
-        svv += v * v * 2;
-        suv += u * v * 2;
-        syu += y * u * 2;
-        syv += y * v * 2;
-        if active_run_len >= 4 {
-            let y2 = u;
-            let u2 = v;
-            let v2 = (prev4[j] >> shift) as i128;
-            suu += u2 * u2;
-            svv += v2 * v2;
-            suv += u2 * v2;
-            syu += y2 * u2;
-            syv += y2 * v2;
+    if active_run_len >= 4 {
+        for j in lo..=hi {
+            let y = (prev1[j] >> shift) as i64;
+            let u = (prev2[j] >> shift) as i64;
+            let v = (prev3[j] >> shift) as i64;
+            let w = (prev4[j] >> shift) as i64;
+            suu += u * u * 2 + v * v;
+            svv += v * v * 2 + w * w;
+            suv += u * v * 2 + v * w;
+            syu += y * u * 2 + u * v;
+            syv += y * v * 2 + u * w;
+        }
+    } else {
+        for j in lo..=hi {
+            let y = (prev1[j] >> shift) as i64;
+            let u = (prev2[j] >> shift) as i64;
+            let v = (prev3[j] >> shift) as i64;
+            suu += u * u * 2;
+            svv += v * v * 2;
+            suv += u * v * 2;
+            syu += y * u * 2;
+            syv += y * v * 2;
         }
     }
 
@@ -437,9 +770,136 @@ fn predict_bin_backward_ar2(
         return prev2[k].wrapping_neg();
     }
 
-    let a1_q8 = (((syu * svv_r - syv * suv) << 8) / det).clamp(-560, 560) as i64;
-    let a2_q8 = (((suu_r * syv - suv * syu) << 8) / det).clamp(-320, 320) as i64;
+    let num1 = syu * svv_r - syv * suv;
+    let num2 = suu_r * syv - suv * syu;
+
+    // Fast hardware 64-bit sdiv whenever |num| < 2^55 (99.99%+ of bins); exact i128 fallback otherwise.
+    const SHIFT8_SAFE: u64 = 1u64 << 55;
+    let a1_q8 = if num1.unsigned_abs() < SHIFT8_SAFE {
+        ((num1 << 8) / det).clamp(-560, 560)
+    } else {
+        ((((num1 as i128) << 8) / (det as i128)).clamp(-560, 560)) as i64
+    };
+    let a2_q8 = if num2.unsigned_abs() < SHIFT8_SAFE {
+        ((num2 << 8) / det).clamp(-320, 320)
+    } else {
+        ((((num2 as i128) << 8) / (det as i128)).clamp(-320, 320)) as i64
+    };
     (((a1_q8 * (prev1[k] as i64) + a2_q8 * (prev2[k] as i64)) + 128) >> 8) as i32
+}
+
+/// Band-level bit-exact backward-adaptive AR(2) predictor: when all bins in the band's 1-bin-halo
+/// have magnitude `< 8192` (`shift == 0`, true for most bands), computes per-bin quadratic terms
+/// ONCE and sums the 3-bin neighborhood `(j-1, j, j+1)` — 3x fewer multiplications and 100% bit-exact.
+#[allow(clippy::too_many_arguments)]
+fn predict_band_backward_ar2(
+    s: usize,
+    e: usize,
+    active_run_len: usize,
+    prev1: &[i32; FRAME_SAMPLES],
+    prev2: &[i32; FRAME_SAMPLES],
+    prev3: &[i32; FRAME_SAMPLES],
+    prev4: &[i32; FRAME_SAMPLES],
+    out: &mut [i32],
+) {
+    let len = e - s;
+    if active_run_len >= 4 && len <= 128 {
+        let lo_b = s.saturating_sub(1);
+        let hi_b = e.min(FRAME_SAMPLES - 1);
+        let halo = hi_b - lo_b + 1;
+        let mut or_mag = 0u32;
+        for j in lo_b..=hi_b {
+            let a = prev1[j];
+            let b = prev2[j];
+            let c = prev3[j];
+            let d = prev4[j];
+            or_mag |= ((a ^ (a >> 31)) | (b ^ (b >> 31)) | (c ^ (c >> 31)) | (d ^ (d >> 31))) as u32;
+        }
+        // If every bin in the band halo fits in 13 bits (< 8192), `shift == 0` everywhere!
+        if or_mag < 8192 {
+            let mut tuu = [0i64; 130];
+            let mut tvv = [0i64; 130];
+            let mut tuv = [0i64; 130];
+            let mut tyu = [0i64; 130];
+            let mut tyv = [0i64; 130];
+            for idx in 0..halo {
+                let j = lo_b + idx;
+                let y = prev1[j] as i64;
+                let u = prev2[j] as i64;
+                let v = prev3[j] as i64;
+                let w = prev4[j] as i64;
+                let uu = u * u;
+                let vv = v * v;
+                tuu[idx] = uu * 2 + vv;
+                tvv[idx] = vv * 2 + w * w;
+                tuv[idx] = u * v * 2 + v * w;
+                tyu[idx] = y * u * 2 + u * v;
+                tyv[idx] = y * v * 2 + u * w;
+            }
+            const SHIFT8_SAFE: u64 = 1u64 << 55;
+            for i in 0..len {
+                let k = s + i;
+                let (suu, svv, suv, syu, syv) = if k > 0 && k + 1 < FRAME_SAMPLES {
+                    let c = k - lo_b;
+                    (
+                        tuu[c - 1] + tuu[c] + tuu[c + 1],
+                        tvv[c - 1] + tvv[c] + tvv[c + 1],
+                        tuv[c - 1] + tuv[c] + tuv[c + 1],
+                        tyu[c - 1] + tyu[c] + tyu[c + 1],
+                        tyv[c - 1] + tyv[c] + tyv[c + 1],
+                    )
+                } else if k == 0 {
+                    (
+                        tuu[0] + tuu[1],
+                        tvv[0] + tvv[1],
+                        tuv[0] + tuv[1],
+                        tyu[0] + tyu[1],
+                        tyv[0] + tyv[1],
+                    )
+                } else {
+                    let c = k - lo_b;
+                    (
+                        tuu[c - 1] + tuu[c],
+                        tvv[c - 1] + tvv[c],
+                        tuv[c - 1] + tuv[c],
+                        tyu[c - 1] + tyu[c],
+                        tyv[c - 1] + tyv[c],
+                    )
+                };
+                if suu == 0 && svv == 0 {
+                    out[i] = 0;
+                    continue;
+                }
+                let reg = ((suu + svv) >> 8).max(16);
+                let suu_r = suu + reg;
+                let svv_r = svv + reg;
+                let det = suu_r * svv_r - suv * suv;
+                if det <= 0 {
+                    out[i] = prev2[k].wrapping_neg();
+                    continue;
+                }
+                let num1 = syu * svv_r - syv * suv;
+                let num2 = suu_r * syv - suv * syu;
+                let a1_q8 = if num1.unsigned_abs() < SHIFT8_SAFE {
+                    ((num1 << 8) / det).clamp(-560, 560)
+                } else {
+                    ((((num1 as i128) << 8) / (det as i128)).clamp(-560, 560)) as i64
+                };
+                let a2_q8 = if num2.unsigned_abs() < SHIFT8_SAFE {
+                    ((num2 << 8) / det).clamp(-320, 320)
+                } else {
+                    ((((num2 as i128) << 8) / (det as i128)).clamp(-320, 320)) as i64
+                };
+                out[i] = (((a1_q8 * (prev1[k] as i64) + a2_q8 * (prev2[k] as i64)) + 128) >> 8)
+                    as i32;
+            }
+            return;
+        }
+    }
+
+    for (i, k) in (s..e).enumerate() {
+        out[i] = predict_bin_backward_ar2(k, active_run_len, prev1, prev2, prev3, prev4);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -515,24 +975,26 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
     out.meta.extend_from_slice(&short_bmp);
 
     let mut rem_writer = BitWriter::with_capacity(padded_work.len() / 3);
-    let mut prev1 = [0i32; FRAME_SAMPLES];
-    let mut prev2 = [0i32; FRAME_SAMPLES];
-    let mut prev3 = [0i32; FRAME_SAMPLES];
-    let mut prev4 = [0i32; FRAME_SAMPLES];
+    // Rotating 4-frame history ring (avoids 16 KiB copy per frame)
+    let mut prev_ring = [[0i32; FRAME_SAMPLES]; 4];
+    let mut head_idx = 0usize; // prev1 = head_idx, prev2 = (head+3)&3, prev3 = (head+2)&3, prev4 = (head+1)&3
     let mut active_run_len = 0usize;
     let mut zz_tmp = Vec::with_capacity(128);
-    let mut ar2_cache = Vec::with_capacity(128);
+    let mut ar2_cache = [0i32; 128];
 
     for f in 0..num_frames {
         if !frame_active[f] {
-            prev4 = [0i32; FRAME_SAMPLES];
-            prev3 = [0i32; FRAME_SAMPLES];
-            prev2 = [0i32; FRAME_SAMPLES];
-            prev1 = [0i32; FRAME_SAMPLES];
-            active_run_len = 0;
+            if active_run_len > 0 {
+                prev_ring = [[0i32; FRAME_SAMPLES]; 4];
+                active_run_len = 0;
+            }
             continue;
         }
         let frame = &spec_buf[f * FRAME_SAMPLES..(f + 1) * FRAME_SAMPLES];
+        let prev1 = &prev_ring[head_idx];
+        let prev2 = &prev_ring[(head_idx + 3) & 3];
+        let prev3 = &prev_ring[(head_idx + 2) & 3];
+        let prev4 = &prev_ring[(head_idx + 1) & 3];
 
         // 32-bit band activity bitmap (empty bands omitted)
         let mut band_mask = 0u32;
@@ -552,23 +1014,20 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
             let s = LONG_BAND_EDGES[b];
             let e = LONG_BAND_EDGES[b + 1];
             let len = e - s;
+            let f_band = &frame[s..e];
 
             let mut best_pred = SpecPred::Base(0);
-            let mut best_norm: u64 = frame[s..e].iter().map(|&x| x.unsigned_abs() as u64).sum();
+            let mut best_norm: u64 = f_band.iter().map(|&x| x.unsigned_abs() as u64).sum();
 
             if !short_flags[f] && active_run_len >= 1 {
-                let norm1: u64 = (s..e)
-                    .map(|k| ((frame[k] as i64) - (prev1[k] as i64)).unsigned_abs())
-                    .sum();
+                let norm1 = sad_i32_diff(f_band, &prev1[s..e]);
                 if norm1 + 6 < best_norm {
                     best_norm = norm1;
                     best_pred = SpecPred::Base(1);
                 }
 
                 if active_run_len >= 2 {
-                    let norm2: u64 = (s..e)
-                        .map(|k| ((frame[k] as i64) + (prev2[k] as i64)).unsigned_abs())
-                        .sum();
+                    let norm2 = sad_i32_sum(f_band, &prev2[s..e]);
                     if norm2 + 6 < best_norm {
                         best_norm = norm2;
                         best_pred = SpecPred::Base(2);
@@ -577,20 +1036,17 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
 
                 // Deterministic pure-integer backward-adaptive AR(2) (zero extra header bits!)
                 if active_run_len >= 3 {
-                    ar2_cache.clear();
-                    let mut norm3: u64 = 0;
-                    for k in s..e {
-                        let p = predict_bin_backward_ar2(
-                            k,
-                            active_run_len,
-                            &prev1,
-                            &prev2,
-                            &prev3,
-                            &prev4,
-                        );
-                        ar2_cache.push(p);
-                        norm3 += ((frame[k] as i64) - (p as i64)).unsigned_abs();
-                    }
+                    predict_band_backward_ar2(
+                        s,
+                        e,
+                        active_run_len,
+                        prev1,
+                        prev2,
+                        prev3,
+                        prev4,
+                        &mut ar2_cache[..len],
+                    );
+                    let norm3 = sad_i32_diff(f_band, &ar2_cache[..len]);
                     if norm3 + 6 < best_norm {
                         best_norm = norm3;
                         best_pred = SpecPred::Base(3);
@@ -599,24 +1055,12 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
 
                 // Scaled Lag-2 (0xF4)
                 if active_run_len >= 2 {
-                    let mut dot: i128 = 0;
-                    let mut den: i128 = 0;
-                    for k in s..e {
-                        let p2 = prev2[k] as i128;
-                        dot += (frame[k] as i128) * p2;
-                        den += p2 * p2;
-                    }
+                    let p2_band = &prev2[s..e];
+                    let (dot, den) = dot_and_den_i32_simd(f_band, p2_band);
                     if den > 64 {
-                        let gq = ((dot * 64 + (if dot >= 0 { den / 2 } else { -den / 2 })) / den)
-                            .clamp(-96, 96) as i8;
+                        let gq = scaled_gain_q6(dot, den);
                         if gq != 0 && gq != -64 {
-                            let gi = gq as i64;
-                            let norm_g: u64 = (s..e)
-                                .map(|k| {
-                                    let p = (gi * (prev2[k] as i64) + 32) >> 6;
-                                    ((frame[k] as i64) - p).unsigned_abs()
-                                })
-                                .sum();
+                            let norm_g = scaled_l1_norm_q6_simd(f_band, p2_band, gq);
                             if norm_g + 14 < best_norm {
                                 best_norm = norm_g;
                                 best_pred = SpecPred::ScaledLag2(gq);
@@ -627,18 +1071,9 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
 
                 // Forward Band AR(2) (0xF5)
                 if active_run_len >= 2 && len >= 4 {
-                    let (mut suu, mut svv, mut suv, mut syu, mut syv) =
-                        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                    for k in s..e {
-                        let y = frame[k] as f64;
-                        let u = prev1[k] as f64;
-                        let v = prev2[k] as f64;
-                        suu += u * u;
-                        svv += v * v;
-                        suv += u * v;
-                        syu += y * u;
-                        syv += y * v;
-                    }
+                    let p1_band = &prev1[s..e];
+                    let p2_band = &prev2[s..e];
+                    let (suu, svv, suv, syu, syv) = band_ar2_stats_f64_simd(f_band, p1_band, p2_band);
                     let reg = 1e-3 * (suu + svv) + 1.0;
                     let suu_r = suu + reg;
                     let svv_r = svv + reg;
@@ -648,15 +1083,7 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
                         let a2 = (suu_r * syv - suv * syu) / det;
                         let a1_q7 = (a1 * 128.0).round().clamp(-320.0, 320.0) as i16;
                         let a2_q7 = (a2 * 128.0).round().clamp(-192.0, 192.0) as i16;
-                        let a1i = a1_q7 as i64;
-                        let a2i = a2_q7 as i64;
-                        let norm_f: u64 = (s..e)
-                            .map(|k| {
-                                let p =
-                                    (a1i * (prev1[k] as i64) + a2i * (prev2[k] as i64) + 64) >> 7;
-                                ((frame[k] as i64) - p).unsigned_abs()
-                            })
-                            .sum();
+                        let norm_f = ar2_l1_norm_q7_simd(f_band, p1_band, p2_band, a1_q7, a2_q7);
                         if norm_f + 24 < best_norm {
                             best_norm = norm_f;
                             best_pred = SpecPred::ForwardAr2(a1_q7, a2_q7);
@@ -666,33 +1093,46 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
 
                 // Pitch-Warped Lag-2 (0xF6): track vibrato/intonation sweeps prev2[k + dk]
                 if b < 22 && active_run_len >= 2 {
+                    let interior = s >= 3 && e + 3 <= FRAME_SAMPLES;
                     for dk in [-3isize, -2, -1, 1, 2, 3] {
-                        let mut dot: i128 = 0;
-                        let mut den: i128 = 0;
-                        for k in s..e {
-                            let sk =
-                                ((k as isize) + dk).clamp(0, FRAME_SAMPLES as isize - 1) as usize;
-                            let p2 = prev2[sk] as i128;
-                            dot += (frame[k] as i128) * p2;
-                            den += p2 * p2;
-                        }
-                        if den > 64 {
-                            let gq = ((dot * 64 + (if dot >= 0 { den / 2 } else { -den / 2 }))
-                                / den)
-                                .clamp(-96, 96) as i8;
-                            let gi = gq as i64;
-                            let norm_w: u64 = (s..e)
-                                .map(|k| {
+                        if interior {
+                            let ws = (s as isize + dk) as usize;
+                            let w_band = &prev2[ws..ws + len];
+                            let (dot, den) = dot_and_den_i32_simd(f_band, w_band);
+                            if den > 64 {
+                                let gq = scaled_gain_q6(dot, den);
+                                let norm_w = scaled_l1_norm_q6_simd(f_band, w_band, gq);
+                                if norm_w + 24 < best_norm {
+                                    best_norm = norm_w;
+                                    best_pred = SpecPred::WarpedLag2(dk, gq);
+                                }
+                            }
+                        } else {
+                            let mut dot: i128 = 0;
+                            let mut den: i128 = 0;
+                            for k in s..e {
+                                let sk = ((k as isize) + dk)
+                                    .clamp(0, FRAME_SAMPLES as isize - 1)
+                                    as usize;
+                                let p2 = prev2[sk] as i128;
+                                dot += (frame[k] as i128) * p2;
+                                den += p2 * p2;
+                            }
+                            if den > 64 {
+                                let gq = scaled_gain_q6(dot, den);
+                                let gi = gq as i64;
+                                let mut norm_w = 0u64;
+                                for k in s..e {
                                     let sk = ((k as isize) + dk)
                                         .clamp(0, FRAME_SAMPLES as isize - 1)
                                         as usize;
                                     let p = (gi * (prev2[sk] as i64) + 32) >> 6;
-                                    ((frame[k] as i64) - p).unsigned_abs()
-                                })
-                                .sum();
-                            if norm_w + 24 < best_norm {
-                                best_norm = norm_w;
-                                best_pred = SpecPred::WarpedLag2(dk, gq);
+                                    norm_w += ((frame[k] as i64) - p).unsigned_abs();
+                                }
+                                if norm_w + 24 < best_norm {
+                                    best_norm = norm_w;
+                                    best_pred = SpecPred::WarpedLag2(dk, gq);
+                                }
                             }
                         }
                     }
@@ -808,14 +1248,23 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
             }
         }
 
-        prev4.copy_from_slice(&prev3);
-        prev3.copy_from_slice(&prev2);
-        prev2.copy_from_slice(&prev1);
-        prev1.copy_from_slice(frame);
+        head_idx = (head_idx + 1) & 3;
+        prev_ring[head_idx].copy_from_slice(frame);
         active_run_len += 1;
     }
 
     out.rem = rem_writer.finish();
+}
+
+#[inline]
+fn scaled_gain_q6(dot: i128, den: i128) -> i8 {
+    let half = if dot >= 0 { den / 2 } else { -den / 2 };
+    let num = dot * 64 + half;
+    if num.unsigned_abs() <= (i64::MAX as u128) && den <= (i64::MAX as i128) {
+        (((num as i64) / (den as i64)).clamp(-96, 96)) as i8
+    } else {
+        ((num / den).clamp(-96, 96)) as i8
+    }
 }
 
 #[inline]
@@ -830,27 +1279,41 @@ fn push_hist(hist: &mut [i32; 8], v: i32) {
     hist[0] = v;
 }
 
+fn hann_window_512() -> &'static [f64; 512] {
+    static HANN: OnceLock<[f64; 512]> = OnceLock::new();
+    HANN.get_or_init(|| {
+        let mut w = [0.0f64; 512];
+        let denom = 511.0f64;
+        for i in 0..512 {
+            w[i] = 0.5 * (1.0 - (2.0 * PI * (i as f64) / denom).cos());
+        }
+        w
+    })
+}
+
 /// Classical Levinson-Durbin autocorrelation order-8 integer LPC solver (`Q10` coefficients).
 fn fit_lpc8_q10(seg: &[i32]) -> Option<[i16; 8]> {
     let n = seg.len();
     if n < 32 {
         return None;
     }
-    let mut win = Vec::with_capacity(n);
-    let denom = (n - 1) as f64;
-    for (i, &v) in seg.iter().enumerate() {
-        let w = 0.5 * (1.0 - (2.0 * PI * (i as f64) / denom).cos());
-        win.push((v as f64) * w);
-    }
-
-    let mut r = [0.0f64; 9];
-    for lag in 0..=8 {
-        let mut s = 0.0f64;
-        for i in lag..n {
-            s += win[i] * win[i - lag];
+    let mut win_stack = [0.0f64; 512];
+    let win = if n == 512 {
+        let hw = hann_window_512();
+        for i in 0..512 {
+            win_stack[i] = (seg[i] as f64) * hw[i];
         }
-        r[lag] = s;
-    }
+        &win_stack[..512]
+    } else {
+        let denom = (n - 1) as f64;
+        for i in 0..n {
+            let w = 0.5 * (1.0 - (2.0 * PI * (i as f64) / denom).cos());
+            win_stack[i] = (seg[i] as f64) * w;
+        }
+        &win_stack[..n]
+    };
+
+    let mut r = autocorr_lpc8_f64(win);
     if r[0] <= 1.0 {
         return None;
     }
@@ -890,108 +1353,156 @@ fn encode_wave_delta_channel(samples: &[i32], out: &mut CandStreams) {
 
     let mut rem_writer = BitWriter::with_capacity(samples.len() / 2);
     let mut hist = [0i32; 8];
-    let mut zz = Vec::with_capacity(block_len);
+    let mut zz = [0u32; 512];
+    let mut lpc_zz = [0u32; 512];
 
     for b in 0..num_blocks {
         let s = b * block_len;
         let e = (s + block_len).min(samples.len());
         let seg = &samples[s..e];
+        let len = seg.len();
         if seg.iter().all(|&x| x == 0) && hist.iter().all(|&x| x == 0) {
             out.meta.push(0xFF);
             continue;
         }
 
-        // Fixed predictors 0, 1, 2
+        // Compute fixed predictor L1 costs (ord 0, 1, 2) in ONE single pass without push_hist!
+        let mut cost0 = 0u64;
+        let mut cost1 = 0u64;
+        let mut cost2 = 0u64;
+        let mut h0 = hist[0];
+        let mut h1 = hist[1];
+        for &v in seg {
+            cost0 += (v as i64).unsigned_abs();
+            cost1 += ((v as i64) - (h0 as i64)).unsigned_abs();
+            let p2 = h0.wrapping_mul(2).wrapping_sub(h1);
+            cost2 += ((v as i64) - (p2 as i64)).unsigned_abs();
+            h1 = h0;
+            h0 = v;
+        }
         let mut best_ord = 0u8;
-        let mut best_cost = u64::MAX;
-        for ord in 0..=2u8 {
-            let mut h = hist;
-            let mut cost = 0u64;
-            for &v in seg {
-                let pred = match ord {
-                    0 => 0,
-                    1 => h[0],
-                    _ => h[0].wrapping_mul(2).wrapping_sub(h[1]),
-                };
-                cost += ((v as i64) - (pred as i64)).unsigned_abs();
-                push_hist(&mut h, v);
-            }
-            if cost < best_cost {
-                best_cost = cost;
-                best_ord = ord;
-            }
+        let mut best_cost = cost0;
+        if cost1 < best_cost {
+            best_cost = cost1;
+            best_ord = 1;
+        }
+        if cost2 < best_cost {
+            best_cost = cost2;
+            best_ord = 2;
         }
 
-        // Adaptive Order-8 Integer Levinson-Durbin LPC
+        // Single-pass Adaptive Order-8 Integer Levinson-Durbin LPC (writes residuals into lpc_zz once!)
         let mut best_lpc: Option<[i16; 8]> = None;
         if let Some(q10) = fit_lpc8_q10(seg) {
-            let mut h = hist;
-            let mut lpc_cost = 0u64;
-            for &v in seg {
-                let mut acc = 0i64;
-                for m in 0..8 {
-                    acc += (q10[m] as i64) * (h[m] as i64);
+            let q_rev = [
+                q10[7] as i32,
+                q10[6] as i32,
+                q10[5] as i32,
+                q10[4] as i32,
+                q10[3] as i32,
+                q10[2] as i32,
+                q10[1] as i32,
+                q10[0] as i32,
+            ];
+            let lpc_cost = if s >= 8 {
+                lpc8_encode_block_simd(samples, s, len, &q_rev, &mut lpc_zz)
+            } else {
+                let mut c = 0u64;
+                let mut h = hist;
+                for i in 0..len {
+                    let v = seg[i];
+                    let acc = if s + i >= 8 {
+                        let win: &[i32; 8] = samples[s + i - 8..s + i].try_into().unwrap();
+                        lpc8_dot_i32(win, &q_rev)
+                    } else {
+                        let mut a = 0i64;
+                        for m in 0..8 {
+                            a += (q10[m] as i64) * (h[m] as i64);
+                        }
+                        a
+                    };
+                    let pred = ((acc + 512) >> 10) as i32;
+                    c += ((v as i64) - (pred as i64)).unsigned_abs();
+                    lpc_zz[i] = zigzag_encode(v.wrapping_sub(pred));
+                    push_hist(&mut h, v);
                 }
-                let pred = ((acc + 512) >> 10) as i32;
-                lpc_cost += ((v as i64) - (pred as i64)).unsigned_abs();
-                push_hist(&mut h, v);
-            }
+                c
+            };
             if lpc_cost * 100 < best_cost * 92 && lpc_cost + 64 < best_cost {
-                best_cost = lpc_cost;
                 best_lpc = Some(q10);
             }
         }
 
-        let _ = best_cost;
-        zz.clear();
-        let mut max_zz = 0u32;
         if let Some(q10) = best_lpc {
-            for &v in seg {
-                let mut acc = 0i64;
-                for m in 0..8 {
-                    acc += (q10[m] as i64) * (hist[m] as i64);
-                }
-                let pred = ((acc + 512) >> 10) as i32;
-                let res = zigzag_encode(v.wrapping_sub(pred));
-                max_zz = max_zz.max(res);
-                zz.push(res);
-                push_hist(&mut hist, v);
+            // Update hist from end of block in O(1)
+            for m in 0..8 {
+                let idx = e.wrapping_sub(1 + m);
+                hist[m] = if idx < samples.len() && e >= 1 + m {
+                    samples[idx]
+                } else {
+                    0
+                };
             }
             out.meta.push(0xFE);
             for &c in &q10 {
                 write_varint(&mut out.meta, zigzag_encode(c as i32) as u64);
             }
             crate::entropy::rans::emit_residual_band_subhdr(
-                &zz,
+                &lpc_zz[..len],
                 &mut out.meta,
                 &mut out.quot,
                 &mut out.micro,
                 &mut rem_writer,
             );
         } else {
-            for &v in seg {
-                let pred = match best_ord {
-                    0 => 0,
-                    1 => hist[0],
-                    _ => hist[0].wrapping_mul(2).wrapping_sub(hist[1]),
-                };
-                let res = zigzag_encode(v.wrapping_sub(pred));
-                max_zz = max_zz.max(res);
-                zz.push(res);
-                push_hist(&mut hist, v);
+            let mut max_zz = 0u32;
+            let mut h0 = hist[0];
+            let mut h1 = hist[1];
+            match best_ord {
+                0 => {
+                    for i in 0..len {
+                        let res = zigzag_encode(seg[i]);
+                        max_zz = max_zz.max(res);
+                        zz[i] = res;
+                    }
+                }
+                1 => {
+                    for i in 0..len {
+                        let v = seg[i];
+                        let res = zigzag_encode(v.wrapping_sub(h0));
+                        max_zz = max_zz.max(res);
+                        zz[i] = res;
+                        h0 = v;
+                    }
+                }
+                _ => {
+                    for i in 0..len {
+                        let v = seg[i];
+                        let pred = h0.wrapping_mul(2).wrapping_sub(h1);
+                        let res = zigzag_encode(v.wrapping_sub(pred));
+                        max_zz = max_zz.max(res);
+                        zz[i] = res;
+                        h1 = h0;
+                        h0 = v;
+                    }
+                }
             }
+            for m in 0..8 {
+                hist[m] = if e >= 1 + m { samples[e - 1 - m] } else { 0 };
+            }
+            let zz_s = &zz[..len];
             if max_zz == 0 {
                 out.meta.push(0xF0 | (best_ord & 0x03));
             } else if max_zz <= 2 {
                 out.meta.push(0xF4 | (best_ord & 0x03));
-                pack_base3_quintets(&zz, &mut out.micro);
+                pack_base3_quintets(zz_s, &mut out.micro);
             } else if max_zz <= 4 {
                 out.meta.push(0xF8 | (best_ord & 0x03));
-                pack_base5_triplets(&zz, &mut out.micro);
+                pack_base5_triplets(zz_s, &mut out.micro);
             } else {
-                let rice_k = optimal_rice_k(&zz);
+                let rice_k = optimal_rice_k(zz_s);
                 out.meta.push((best_ord & 0x03) | (rice_k << 2));
-                split_rice_band(&zz, rice_k, &mut out.quot, &mut rem_writer);
+                split_rice_band(zz_s, rice_k, &mut out.quot, &mut rem_writer);
             }
         }
     }
@@ -1031,7 +1542,10 @@ pub fn decode_lossless_qaa(bytes: &[u8], header: &QaaHeader) -> Result<Vec<i32>,
         });
     }
 
-    let mut out_pcm = vec![0i32; total_samples * ch];
+    // Validate all cluster payload ranges and check disjoint output spans for parallel decoding
+    let mut cluster_slices: Vec<(&[u8], usize, usize, u32)> = Vec::with_capacity(num_clusters);
+    let mut all_disjoint = true;
+    let mut prev_end = 0usize;
     for entry in &entries {
         let c_len = entry.compressed_size as usize;
         if pos + c_len > bytes.len() {
@@ -1049,8 +1563,40 @@ pub fn decode_lossless_qaa(bytes: &[u8], header: &QaaHeader) -> Result<Vec<i32>,
                 "cluster sample bounds exceed total_samples".into(),
             ));
         }
-        let dst = &mut out_pcm[s_off * ch..(s_off + s_cnt) * ch];
-        decode_lossless_cluster(payload, entry.flags, ch, s_cnt, dst)?;
+        if s_off < prev_end {
+            all_disjoint = false;
+        }
+        prev_end = s_off + s_cnt;
+        cluster_slices.push((payload, s_off, s_cnt, entry.flags));
+    }
+
+    let mut out_pcm = vec![0i32; total_samples * ch];
+    if all_disjoint && cluster_slices.len() > 1 {
+        struct SyncMutPtr(*mut i32);
+        unsafe impl Sync for SyncMutPtr {}
+        let base = SyncMutPtr(out_pcm.as_mut_ptr());
+        let first_err: std::sync::Mutex<Option<QuaAudioError>> = std::sync::Mutex::new(None);
+        par_for(cluster_slices.len(), |i| {
+            let (payload, s_off, s_cnt, flags) = cluster_slices[i];
+            let dst = unsafe {
+                let _ = &base;
+                std::slice::from_raw_parts_mut(base.0.add(s_off * ch), s_cnt * ch)
+            };
+            if let Err(err) = decode_lossless_cluster(payload, flags, ch, s_cnt, dst) {
+                let mut g = first_err.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(err);
+                }
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+    } else {
+        for (payload, s_off, s_cnt, flags) in cluster_slices {
+            let dst = &mut out_pcm[s_off * ch..(s_off + s_cnt) * ch];
+            decode_lossless_cluster(payload, flags, ch, s_cnt, dst)?;
+        }
     }
 
     let actual_crc = crc32_i32_samples(&out_pcm);
@@ -1106,10 +1652,16 @@ pub(crate) fn decode_lossless_cluster_from_parts(
         lossless_ms_inverse(&mut left[0], &mut right[0]);
     }
 
-    for i in 0..sample_count {
-        let base = i * ch;
-        for c in 0..ch {
-            dst_interleaved[base + c] = chans[c][i];
+    if ch == 2 {
+        interleave_stereo_i32(&chans[0], &chans[1], dst_interleaved);
+    } else if ch == 1 {
+        dst_interleaved.copy_from_slice(&chans[0]);
+    } else {
+        for i in 0..sample_count {
+            let base = i * ch;
+            for c in 0..ch {
+                dst_interleaved[base + c] = chans[c][i];
+            }
         }
     }
     Ok(())
@@ -1292,20 +1844,17 @@ fn decode_channel_cluster(
             *mpos += short_bmp_len;
 
             let mut spec_buf = vec![0i32; num_frames * FRAME_SAMPLES];
-            let mut prev1 = [0i32; FRAME_SAMPLES];
-            let mut prev2 = [0i32; FRAME_SAMPLES];
-            let mut prev3 = [0i32; FRAME_SAMPLES];
-            let mut prev4 = [0i32; FRAME_SAMPLES];
+            let mut prev_ring = [[0i32; FRAME_SAMPLES]; 4];
+            let mut head_idx = 0usize;
             let mut active_run_len = 0usize;
-            let mut zz_buf = vec![0u32; 128];
+            let mut zz_buf = [0u32; 128];
 
             for f in 0..num_frames {
                 if !frame_active[f] {
-                    prev4 = [0i32; FRAME_SAMPLES];
-                    prev3 = [0i32; FRAME_SAMPLES];
-                    prev2 = [0i32; FRAME_SAMPLES];
-                    prev1 = [0i32; FRAME_SAMPLES];
-                    active_run_len = 0;
+                    if active_run_len > 0 {
+                        prev_ring = [[0i32; FRAME_SAMPLES]; 4];
+                        active_run_len = 0;
+                    }
                     continue;
                 }
                 if *mpos + 4 > meta.len() {
@@ -1315,6 +1864,11 @@ fn decode_channel_cluster(
                 }
                 let band_mask = u32::from_le_bytes(meta[*mpos..*mpos + 4].try_into().unwrap());
                 *mpos += 4;
+
+                let prev1 = &prev_ring[head_idx];
+                let prev2 = &prev_ring[(head_idx + 3) & 3];
+                let prev3 = &prev_ring[(head_idx + 2) & 3];
+                let prev4 = &prev_ring[(head_idx + 1) & 3];
 
                 let frame = &mut spec_buf[f * FRAME_SAMPLES..(f + 1) * FRAME_SAMPLES];
                 for b in 0..NUM_BANDS {
@@ -1331,9 +1885,6 @@ fn decode_channel_cluster(
                     }
                     let hdr = meta[*mpos];
                     *mpos += 1;
-                    if zz_buf.len() < len {
-                        zz_buf.resize(len, 0);
-                    }
 
                     match hdr {
                         0xF4 => {
@@ -1423,7 +1974,7 @@ fn decode_channel_cluster(
                             ));
                         }
                         _ => {
-                            let pred = if hdr >= 0xF0 { hdr & 0x03 } else { hdr & 0x03 };
+                            let pred = hdr & 0x03;
                             if (0xF0..=0xF3).contains(&hdr) {
                                 zz_buf[..len].fill(0);
                             } else if (0xF8..=0xFB).contains(&hdr) {
@@ -1446,33 +1997,48 @@ fn decode_channel_cluster(
                                     &mut zz_buf[..len],
                                 )?;
                             }
-                            for (i, k) in (s..e).enumerate() {
-                                let res = zigzag_decode(zz_buf[i]);
-                                frame[k] = match pred {
-                                    1 => res.wrapping_add(prev1[k]),
-                                    2 => res.wrapping_sub(prev2[k]),
-                                    3 => {
-                                        let p = predict_bin_backward_ar2(
-                                            k,
-                                            active_run_len,
-                                            &prev1,
-                                            &prev2,
-                                            &prev3,
-                                            &prev4,
-                                        );
-                                        res.wrapping_add(p)
+                            match pred {
+                                0 => {
+                                    for i in 0..len {
+                                        frame[s + i] = zigzag_decode(zz_buf[i]);
                                     }
-                                    _ => res,
-                                };
+                                }
+                                1 => {
+                                    for i in 0..len {
+                                        frame[s + i] =
+                                            zigzag_decode(zz_buf[i]).wrapping_add(prev1[s + i]);
+                                    }
+                                }
+                                2 => {
+                                    for i in 0..len {
+                                        frame[s + i] =
+                                            zigzag_decode(zz_buf[i]).wrapping_sub(prev2[s + i]);
+                                    }
+                                }
+                                _ => {
+                                    let mut ar2_pred = [0i32; 128];
+                                    predict_band_backward_ar2(
+                                        s,
+                                        e,
+                                        active_run_len,
+                                        prev1,
+                                        prev2,
+                                        prev3,
+                                        prev4,
+                                        &mut ar2_pred[..len],
+                                    );
+                                    for i in 0..len {
+                                        frame[s + i] =
+                                            zigzag_decode(zz_buf[i]).wrapping_add(ar2_pred[i]);
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                prev4.copy_from_slice(&prev3);
-                prev3.copy_from_slice(&prev2);
-                prev2.copy_from_slice(&prev1);
-                prev1.copy_from_slice(frame);
+                head_idx = (head_idx + 1) & 3;
+                prev_ring[head_idx].copy_from_slice(frame);
                 active_run_len += 1;
             }
 
@@ -1573,16 +2139,38 @@ fn decode_wave_delta_channel(
                 rem_reader,
                 &mut zz[..len],
             )?;
-            for i in 0..len {
-                let mut acc = 0i64;
-                for m in 0..8 {
-                    acc += (q10[m] as i64) * (hist[m] as i64);
+            let q_rev = [
+                q10[7] as i32,
+                q10[6] as i32,
+                q10[5] as i32,
+                q10[4] as i32,
+                q10[3] as i32,
+                q10[2] as i32,
+                q10[1] as i32,
+                q10[0] as i32,
+            ];
+            if s >= 8 {
+                lpc8_decode_block_simd(out_chan, s, &zz[..len], &q_rev);
+            } else {
+                for i in 0..len {
+                    let acc = if s + i >= 8 {
+                        let win: &[i32; 8] = out_chan[s + i - 8..s + i].try_into().unwrap();
+                        lpc8_dot_i32(win, &q_rev)
+                    } else {
+                        let mut a = 0i64;
+                        for m in 0..8 {
+                            a += (q10[m] as i64) * (hist[m] as i64);
+                        }
+                        a
+                    };
+                    let pred = ((acc + 512) >> 10) as i32;
+                    let val = zigzag_decode(zz[i]).wrapping_add(pred);
+                    out_chan[s + i] = val;
+                    push_hist(&mut hist, val);
                 }
-                let pred = ((acc + 512) >> 10) as i32;
-                let res = zigzag_decode(zz[i]);
-                let val = res.wrapping_add(pred);
-                out_chan[s + i] = val;
-                push_hist(&mut hist, val);
+            }
+            for m in 0..8 {
+                hist[m] = if e >= 1 + m { out_chan[e - 1 - m] } else { 0 };
             }
             continue;
         }
@@ -1608,16 +2196,33 @@ fn decode_wave_delta_channel(
             unsplit_rice_band(len, rice_k, quot, qpos, rem_reader, &mut zz[..len])?;
         }
 
-        for i in 0..len {
-            let res = zigzag_decode(zz[i]);
-            let pred = match ord {
-                0 => 0,
-                1 => hist[0],
-                _ => hist[0].wrapping_mul(2).wrapping_sub(hist[1]),
-            };
-            let val = res.wrapping_add(pred);
-            out_chan[s + i] = val;
-            push_hist(&mut hist, val);
+        let mut h0 = hist[0];
+        let mut h1 = hist[1];
+        match ord {
+            0 => {
+                for i in 0..len {
+                    out_chan[s + i] = zigzag_decode(zz[i]);
+                }
+            }
+            1 => {
+                for i in 0..len {
+                    let val = zigzag_decode(zz[i]).wrapping_add(h0);
+                    out_chan[s + i] = val;
+                    h0 = val;
+                }
+            }
+            _ => {
+                for i in 0..len {
+                    let pred = h0.wrapping_mul(2).wrapping_sub(h1);
+                    let val = zigzag_decode(zz[i]).wrapping_add(pred);
+                    out_chan[s + i] = val;
+                    h1 = h0;
+                    h0 = val;
+                }
+            }
+        }
+        for m in 0..8 {
+            hist[m] = if e >= 1 + m { out_chan[e - 1 - m] } else { 0 };
         }
     }
     Ok(())

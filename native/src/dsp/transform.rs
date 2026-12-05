@@ -8,6 +8,14 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use crate::format::{FRAME_SAMPLES, SHORT_BLOCKS_PER_FRAME, SHORT_SAMPLES};
+use crate::simd::{
+    fft_radix2_butterfly_slice, imdct_overlap_add_win_simd, int_dct4_stages_12_fwd_fast,
+    int_dct4_stages_12_inv_fast, lift_butterfly_fwd_const, lift_butterfly_fwd_const_fast,
+    lift_butterfly_inv_const, lift_butterfly_inv_const_fast, lift_fwd_scalar_noflip,
+    lift_inv_scalar_noflip, lift_slice_fwd_flip, lift_slice_fwd_flip_fast, lift_slice_fwd_noflip,
+    lift_slice_fwd_noflip_fast, lift_slice_inv_flip, lift_slice_inv_flip_fast,
+    lift_slice_inv_noflip, lift_slice_inv_noflip_fast, mdct_window_fold_simd,
+};
 
 const LIFT_SHIFT: u32 = 24;
 const LIFT_SCALE: i64 = 1 << LIFT_SHIFT;
@@ -44,8 +52,8 @@ pub struct LiftingRotor {
 }
 
 impl LiftingRotor {
-    /// Compute deterministic Q24 shear constants using pure Taylor series in integer-rounded i128/f64
-    /// (seeded strictly from fixed-point integer ratios so all IEEE-754 targets yield identical Q24 ints).
+    /// Compute deterministic Q24 shear constants using pure Taylor series in integer-rounded i128
+    /// (seeded strictly from fixed-point integer ratios so all targets yield identical Q24 ints).
     pub fn from_pi_ratio(numer: i64, denom: i64) -> Self {
         // Normalize numer / denom * pi into (-1, 1] * pi
         let two_d = 2 * denom;
@@ -140,85 +148,123 @@ impl LiftingRotor {
     }
 }
 
+/// Structure-of-Arrays SIMD-ready Q24 lifting tables for exact reversible IntDCT-IV.
 struct IntDct4Tables {
     n: usize,
     m: usize,
     bitrev: Vec<usize>,
-    pre: Vec<LiftingRotor>,
-    post: Vec<LiftingRotor>,
-    fft_twiddles: Vec<LiftingRotor>,
-    butterfly_pi4: LiftingRotor,
-    window: Vec<LiftingRotor>,
+    pre_s1: Vec<i32>,
+    pre_s2: Vec<i32>,
+    post_s1: Vec<i32>,
+    post_s2: Vec<i32>,
+    tw_s1: Vec<i32>,
+    tw_s2: Vec<i32>,
+    bf_s1: i32,
+    bf_s2: i32,
+    win_s1: Vec<i32>,
+    win_s2: Vec<i32>,
 }
 
 impl IntDct4Tables {
     fn new(n: usize) -> Self {
-        assert!(n >= 4 && n.is_power_of_two());
+        assert!(n >= 4 && n.is_power_of_two() && n <= FRAME_SAMPLES);
         let m = n / 2;
         let bits = m.trailing_zeros();
         let bitrev = (0..m)
             .map(|i| i.reverse_bits() >> (usize::BITS - bits))
             .collect();
 
-        // Pre-twiddle: phi_k = pi * (k + 1/4) / (2 * M) = pi * (4*k + 1) / (8 * M)
-        let pre = (0..m)
-            .map(|k| LiftingRotor::from_pi_ratio((4 * k + 1) as i64, (8 * m) as i64))
-            .collect();
+        // Pre-twiddle: phi_k = pi * (4*k + 1) / (8 * M) in (0, pi/2) -> flip always false
+        let mut pre_s1 = Vec::with_capacity(m);
+        let mut pre_s2 = Vec::with_capacity(m);
+        for k in 0..m {
+            let r = LiftingRotor::from_pi_ratio((4 * k + 1) as i64, (8 * m) as i64);
+            debug_assert!(!r.flip);
+            pre_s1.push(r.s1_q24 as i32);
+            pre_s2.push(r.s2_q24 as i32);
+        }
 
-        // Post-twiddle: psi_r = pi * r / (2 * M)
-        let post = (0..m)
-            .map(|r| LiftingRotor::from_pi_ratio(r as i64, (2 * m) as i64))
-            .collect();
+        // Post-twiddle: psi_r = pi * r / (2 * M) in [0, pi/2) -> flip always false
+        let mut post_s1 = Vec::with_capacity(m);
+        let mut post_s2 = Vec::with_capacity(m);
+        for r_idx in 0..m {
+            let r = LiftingRotor::from_pi_ratio(r_idx as i64, (2 * m) as i64);
+            debug_assert!(!r.flip);
+            post_s1.push(r.s1_q24 as i32);
+            post_s2.push(r.s2_q24 as i32);
+        }
 
-        // Radix-2 FFT twiddles for +i * 2 * pi * j / len = pi * (2 * j) / half
-        let mut fft_twiddles = Vec::with_capacity(m);
+        // Radix-2 FFT twiddles for pi * (2 * j) / (2 * half):
+        // j in 0..=half/2 has flip == false; j in (half/2 + 1)..half has flip == true!
+        let mut tw_s1 = Vec::with_capacity(m);
+        let mut tw_s2 = Vec::with_capacity(m);
         let mut half = 1usize;
         while half < m {
             for j in 0..half {
-                fft_twiddles.push(LiftingRotor::from_pi_ratio(
-                    (2 * j) as i64,
-                    (2 * half) as i64,
-                ));
+                let r = LiftingRotor::from_pi_ratio((2 * j) as i64, (2 * half) as i64);
+                debug_assert_eq!(r.flip, j > half / 2);
+                tw_s1.push(r.s1_q24 as i32);
+                tw_s2.push(r.s2_q24 as i32);
             }
             half *= 2;
         }
 
-        // Unitary radix-2 butterfly: (a + b)/sqrt(2), (a - b)/sqrt(2)
-        // First negate b' = -b, then rotate (a, b') by -pi/4 => (a*cos + b*sin, -a*sin - b*cos),
-        // wait: R(-pi/4) * [a, b]^T = [(a + b)/sqrt(2), (-a + b)/sqrt(2)], negate second -> (a - b)/sqrt(2)!
-        let butterfly_pi4 = LiftingRotor::from_pi_ratio(-1, 4);
+        // Unitary radix-2 butterfly: R(-pi/4) -> flip always false
+        let bf = LiftingRotor::from_pi_ratio(-1, 4);
+        debug_assert!(!bf.flip);
 
-        // Sine window angle alpha_q = pi * (q + 1/2) / (2 * N) = pi * (2*q + 1) / (4 * N)
-        let window = (0..m)
-            .map(|q| LiftingRotor::from_pi_ratio((2 * q + 1) as i64, (4 * n) as i64))
-            .collect();
+        // Sine window angle alpha_q = pi * (2*q + 1) / (4 * N) in (0, pi/4) -> flip always false
+        let mut win_s1 = Vec::with_capacity(m);
+        let mut win_s2 = Vec::with_capacity(m);
+        for q in 0..m {
+            let r = LiftingRotor::from_pi_ratio((2 * q + 1) as i64, (4 * n) as i64);
+            debug_assert!(!r.flip);
+            win_s1.push(r.s1_q24 as i32);
+            win_s2.push(r.s2_q24 as i32);
+        }
 
         Self {
             n,
             m,
             bitrev,
-            pre,
-            post,
-            fft_twiddles,
-            butterfly_pi4,
-            window,
+            pre_s1,
+            pre_s2,
+            post_s1,
+            post_s2,
+            tw_s1,
+            tw_s2,
+            bf_s1: bf.s1_q24 as i32,
+            bf_s2: bf.s2_q24 as i32,
+            win_s1,
+            win_s2,
         }
     }
 
-    /// Exact reversible integer DCT-IV of length `n`.
+    /// Exact reversible integer DCT-IV of length `n` (zero heap allocation, SIMD Q24 lifting).
     fn forward_dct4(&self, buf: &mut [i32]) {
         debug_assert_eq!(buf.len(), self.n);
         let m = self.m;
-        let mut re = vec![0i32; m];
-        let mut im = vec![0i32; m];
+        let mut re = [0i32; FRAME_SAMPLES / 2];
+        let mut im = [0i32; FRAME_SAMPLES / 2];
+        let re = &mut re[..m];
+        let im = &mut im[..m];
 
-        // 1. Pack (x[2k], -x[N - 1 - 2k]) and apply pre-rotation
+        // 1. Pack (x[2k], -x[N - 1 - 2k]) while tracking peak magnitude for free!
+        // When peak < 2^23 (all 8/16/24-bit audio), unitary transform guarantees all intermediate
+        // lifting values stay strictly < 2^29, eliminating per-stage overflow checks.
+        let mut mag_or = 0u32;
         for k in 0..m {
-            let mut u = buf[2 * k];
-            let mut v = -buf[self.n - 1 - 2 * k];
-            self.pre[k].forward(&mut u, &mut v);
-            re[k] = u;
-            im[k] = v;
+            let a = buf[2 * k];
+            let b = buf[self.n - 1 - 2 * k].wrapping_neg();
+            re[k] = a;
+            im[k] = b;
+            mag_or |= ((a ^ (a >> 31)) | (b ^ (b >> 31))) as u32;
+        }
+        let fast = mag_or < (1u32 << 23);
+        if fast {
+            lift_slice_fwd_noflip_fast(re, im, &self.pre_s1, &self.pre_s2);
+        } else {
+            lift_slice_fwd_noflip(re, im, &self.pre_s1, &self.pre_s2);
         }
 
         // 2. Bit-reversal permutation
@@ -231,101 +277,197 @@ impl IntDct4Tables {
         }
 
         // 3. Unitary Radix-2 FFT stages (+i * 2 * pi * j * k / M)
-        let mut half = 1usize;
-        let mut tw_base = 0usize;
+        let bf_s1 = self.bf_s1;
+        let bf_s2 = self.bf_s2;
+
+        // Stages half = 1 and half = 2 (fused SIMD when fast && m >= 16)
+        if fast && m >= 16 && (m & 15) == 0 {
+            int_dct4_stages_12_fwd_fast(re, im, bf_s1, bf_s2, self.tw_s1[2], self.tw_s2[2]);
+        } else {
+            for base in (0..m).step_by(2) {
+                let (mut r0, mut r1) = (re[base], re[base + 1]);
+                lift_fwd_scalar_noflip(&mut r0, &mut r1, bf_s1, bf_s2);
+                re[base] = r0;
+                re[base + 1] = r1.wrapping_neg();
+
+                let (mut m0, mut m1) = (im[base], im[base + 1]);
+                lift_fwd_scalar_noflip(&mut m0, &mut m1, bf_s1, bf_s2);
+                im[base] = m0;
+                im[base + 1] = m1.wrapping_neg();
+            }
+
+            if m >= 4 {
+                let tw1_s1 = self.tw_s1[2];
+                let tw1_s2 = self.tw_s2[2];
+                for base in (0..m).step_by(4) {
+                    let (mut u1, mut v1) = (re[base + 3], im[base + 3]);
+                    lift_fwd_scalar_noflip(&mut u1, &mut v1, tw1_s1, tw1_s2);
+                    re[base + 3] = u1;
+                    im[base + 3] = v1;
+
+                    for j in 0..2 {
+                        let (mut r0, mut r1) = (re[base + j], re[base + j + 2]);
+                        lift_fwd_scalar_noflip(&mut r0, &mut r1, bf_s1, bf_s2);
+                        re[base + j] = r0;
+                        re[base + j + 2] = r1.wrapping_neg();
+
+                        let (mut m0, mut m1) = (im[base + j], im[base + j + 2]);
+                        lift_fwd_scalar_noflip(&mut m0, &mut m1, bf_s1, bf_s2);
+                        im[base + j] = m0;
+                        im[base + j + 2] = m1.wrapping_neg();
+                    }
+                }
+            }
+        }
+
+        // Stages half >= 4 (SIMD twiddles + SIMD butterflies!)
+        let mut half = 4usize;
+        let mut tw_base = 3usize; // 1 + 2
         while half < m {
             let step = half * 2;
-            for base in (0..m).step_by(step) {
-                for j in 0..half {
-                    let i0 = base + j;
-                    let i1 = i0 + half;
-                    if j > 0 {
-                        let mut u1 = re[i1];
-                        let mut v1 = im[i1];
-                        self.fft_twiddles[tw_base + j].forward(&mut u1, &mut v1);
-                        re[i1] = u1;
-                        im[i1] = v1;
-                    }
-                    // Butterfly: R(-pi/4) on (a, b) -> ((a+b)/sqrt(2), (-a+b)/sqrt(2)), then negate second
-                    let mut r0 = re[i0];
-                    let mut r1 = re[i1];
-                    self.butterfly_pi4.forward(&mut r0, &mut r1);
-                    re[i0] = r0;
-                    re[i1] = -r1;
+            let split = half / 2 + 1; // 1..split has flip=false, split..half has flip=true
+            let s1_noflip = &self.tw_s1[tw_base + 1..tw_base + split];
+            let s2_noflip = &self.tw_s2[tw_base + 1..tw_base + split];
+            let s1_flip = &self.tw_s1[tw_base + split..tw_base + half];
+            let s2_flip = &self.tw_s2[tw_base + split..tw_base + half];
 
-                    let mut m0 = im[i0];
-                    let mut m1 = im[i1];
-                    self.butterfly_pi4.forward(&mut m0, &mut m1);
-                    im[i0] = m0;
-                    im[i1] = -m1;
+            for base in (0..m).step_by(step) {
+                let (r_lo, r_hi) = re[base..base + step].split_at_mut(half);
+                let (i_lo, i_hi) = im[base..base + step].split_at_mut(half);
+
+                if fast {
+                    lift_slice_fwd_noflip_fast(
+                        &mut r_hi[1..split],
+                        &mut i_hi[1..split],
+                        s1_noflip,
+                        s2_noflip,
+                    );
+                    lift_slice_fwd_flip_fast(&mut r_hi[split..], &mut i_hi[split..], s1_flip, s2_flip);
+                    lift_butterfly_fwd_const_fast(r_lo, r_hi, bf_s1, bf_s2);
+                    lift_butterfly_fwd_const_fast(i_lo, i_hi, bf_s1, bf_s2);
+                } else {
+                    lift_slice_fwd_noflip(&mut r_hi[1..split], &mut i_hi[1..split], s1_noflip, s2_noflip);
+                    lift_slice_fwd_flip(&mut r_hi[split..], &mut i_hi[split..], s1_flip, s2_flip);
+                    lift_butterfly_fwd_const(r_lo, r_hi, bf_s1, bf_s2);
+                    lift_butterfly_fwd_const(i_lo, i_hi, bf_s1, bf_s2);
                 }
             }
             tw_base += half;
             half = step;
         }
 
-        // 4. Post-rotation and unpack
+        // 4. SIMD post-rotation and unpack
+        if fast {
+            lift_slice_fwd_noflip_fast(re, im, &self.post_s1, &self.post_s2);
+        } else {
+            lift_slice_fwd_noflip(re, im, &self.post_s1, &self.post_s2);
+        }
         for r in 0..m {
-            let mut u = re[r];
-            let mut v = im[r];
-            self.post[r].forward(&mut u, &mut v);
-            buf[2 * r] = u;
-            buf[self.n - 1 - 2 * r] = v;
+            buf[2 * r] = re[r];
+            buf[self.n - 1 - 2 * r] = im[r];
         }
     }
 
-    /// Exact integer inverse of `forward_dct4` (reverses every lifting step in exact reverse order).
+    /// Exact integer inverse of `forward_dct4` (zero heap allocation, SIMD Q24 lifting).
     fn inverse_dct4(&self, buf: &mut [i32]) {
         debug_assert_eq!(buf.len(), self.n);
         let m = self.m;
-        let mut re = vec![0i32; m];
-        let mut im = vec![0i32; m];
+        let mut re = [0i32; FRAME_SAMPLES / 2];
+        let mut im = [0i32; FRAME_SAMPLES / 2];
+        let re = &mut re[..m];
+        let im = &mut im[..m];
 
-        // Reverse step 4
+        // Reverse step 4 (track peak magnitude for free!)
+        let mut mag_or = 0u32;
         for r in 0..m {
-            let mut u = buf[2 * r];
-            let mut v = buf[self.n - 1 - 2 * r];
-            self.post[r].inverse(&mut u, &mut v);
-            re[r] = u;
-            im[r] = v;
+            let a = buf[2 * r];
+            let b = buf[self.n - 1 - 2 * r];
+            re[r] = a;
+            im[r] = b;
+            mag_or |= ((a ^ (a >> 31)) | (b ^ (b >> 31))) as u32;
+        }
+        let fast = mag_or < (1u32 << 23);
+        if fast {
+            lift_slice_inv_noflip_fast(re, im, &self.post_s1, &self.post_s2);
+        } else {
+            lift_slice_inv_noflip(re, im, &self.post_s1, &self.post_s2);
         }
 
-        // Reverse step 3: stages from half = m/2 down to 1
+        // Reverse step 3: stages from half = m/2 down to 4 (SIMD)
+        let bf_s1 = self.bf_s1;
+        let bf_s2 = self.bf_s2;
         let mut half = m / 2;
-        let mut tw_base = self.fft_twiddles.len();
-        while half >= 1 {
+        let mut tw_base = self.tw_s1.len();
+        while half >= 4 {
             tw_base -= half;
             let step = half * 2;
+            let split = half / 2 + 1;
+            let s1_noflip = &self.tw_s1[tw_base + 1..tw_base + split];
+            let s2_noflip = &self.tw_s2[tw_base + 1..tw_base + split];
+            let s1_flip = &self.tw_s1[tw_base + split..tw_base + half];
+            let s2_flip = &self.tw_s2[tw_base + split..tw_base + half];
+
             for base in (0..m).step_by(step) {
-                for j in 0..half {
-                    let i0 = base + j;
-                    let i1 = i0 + half;
+                let (r_lo, r_hi) = re[base..base + step].split_at_mut(half);
+                let (i_lo, i_hi) = im[base..base + step].split_at_mut(half);
 
-                    let mut m0 = im[i0];
-                    let mut m1 = -im[i1];
-                    self.butterfly_pi4.inverse(&mut m0, &mut m1);
-                    im[i0] = m0;
-                    im[i1] = m1;
-
-                    let mut r0 = re[i0];
-                    let mut r1 = -re[i1];
-                    self.butterfly_pi4.inverse(&mut r0, &mut r1);
-                    re[i0] = r0;
-                    re[i1] = r1;
-
-                    if j > 0 {
-                        let mut u1 = re[i1];
-                        let mut v1 = im[i1];
-                        self.fft_twiddles[tw_base + j].inverse(&mut u1, &mut v1);
-                        re[i1] = u1;
-                        im[i1] = v1;
-                    }
+                if fast {
+                    lift_butterfly_inv_const_fast(i_lo, i_hi, bf_s1, bf_s2);
+                    lift_butterfly_inv_const_fast(r_lo, r_hi, bf_s1, bf_s2);
+                    lift_slice_inv_noflip_fast(
+                        &mut r_hi[1..split],
+                        &mut i_hi[1..split],
+                        s1_noflip,
+                        s2_noflip,
+                    );
+                    lift_slice_inv_flip_fast(&mut r_hi[split..], &mut i_hi[split..], s1_flip, s2_flip);
+                } else {
+                    lift_butterfly_inv_const(i_lo, i_hi, bf_s1, bf_s2);
+                    lift_butterfly_inv_const(r_lo, r_hi, bf_s1, bf_s2);
+                    lift_slice_inv_noflip(&mut r_hi[1..split], &mut i_hi[1..split], s1_noflip, s2_noflip);
+                    lift_slice_inv_flip(&mut r_hi[split..], &mut i_hi[split..], s1_flip, s2_flip);
                 }
             }
-            if half == 1 {
-                break;
-            }
             half /= 2;
+        }
+
+        // Reverse stages half = 2 and half = 1 (fused SIMD when fast && m >= 16)
+        if fast && m >= 16 && (m & 15) == 0 {
+            int_dct4_stages_12_inv_fast(re, im, bf_s1, bf_s2, self.tw_s1[2], self.tw_s2[2]);
+        } else {
+            if m >= 4 {
+                let tw1_s1 = self.tw_s1[2];
+                let tw1_s2 = self.tw_s2[2];
+                for base in (0..m).step_by(4) {
+                    for j in 0..2 {
+                        let (mut m0, mut m1) = (im[base + j], im[base + j + 2].wrapping_neg());
+                        lift_inv_scalar_noflip(&mut m0, &mut m1, bf_s1, bf_s2);
+                        im[base + j] = m0;
+                        im[base + j + 2] = m1;
+
+                        let (mut r0, mut r1) = (re[base + j], re[base + j + 2].wrapping_neg());
+                        lift_inv_scalar_noflip(&mut r0, &mut r1, bf_s1, bf_s2);
+                        re[base + j] = r0;
+                        re[base + j + 2] = r1;
+                    }
+                    let (mut u1, mut v1) = (re[base + 3], im[base + 3]);
+                    lift_inv_scalar_noflip(&mut u1, &mut v1, tw1_s1, tw1_s2);
+                    re[base + 3] = u1;
+                    im[base + 3] = v1;
+                }
+            }
+
+            for base in (0..m).step_by(2) {
+                let (mut m0, mut m1) = (im[base], im[base + 1].wrapping_neg());
+                lift_inv_scalar_noflip(&mut m0, &mut m1, bf_s1, bf_s2);
+                im[base] = m0;
+                im[base + 1] = m1;
+
+                let (mut r0, mut r1) = (re[base], re[base + 1].wrapping_neg());
+                lift_inv_scalar_noflip(&mut r0, &mut r1, bf_s1, bf_s2);
+                re[base] = r0;
+                re[base + 1] = r1;
+            }
         }
 
         // Reverse step 2: bit-reversal is an involution
@@ -338,12 +480,14 @@ impl IntDct4Tables {
         }
 
         // Reverse step 1
+        if fast {
+            lift_slice_inv_noflip_fast(re, im, &self.pre_s1, &self.pre_s2);
+        } else {
+            lift_slice_inv_noflip(re, im, &self.pre_s1, &self.pre_s2);
+        }
         for k in 0..m {
-            let mut u = re[k];
-            let mut v = im[k];
-            self.pre[k].inverse(&mut u, &mut v);
-            buf[2 * k] = u;
-            buf[self.n - 1 - 2 * k] = -v;
+            buf[2 * k] = re[k];
+            buf[self.n - 1 - 2 * k] = im[k].wrapping_neg();
         }
     }
 }
@@ -359,8 +503,7 @@ fn int_tables_short() -> &'static IntDct4Tables {
 }
 
 /// Forward exact reversible Lapped IntMDCT over a cluster of `k * FRAME_SAMPLES` samples.
-/// Non-expansive (`samples.len()` integers in -> `samples.len()` spectral bins out) using
-/// lapped Givens window folding across adjacent frames and reflected cluster boundaries.
+/// Zero heap allocations (in-place rolling half-block shift + SIMD Q24 Givens lifting).
 pub fn int_mdct_cluster_forward(samples: &mut [i32], short_flags: &[bool]) {
     let n = FRAME_SAMPLES;
     let half = n / 2;
@@ -374,38 +517,43 @@ pub fn int_mdct_cluster_forward(samples: &mut [i32], short_flags: &[bool]) {
     let tbl_long = int_tables_long();
     let tbl_short = int_tables_short();
 
-    // 1. Intra-block Princen-Bradley window Givens folding on each N-sample block:
-    // [top[q], bot[q]] = R(alpha_q) * [B[q], -B[N - 1 - q]]
-    // where top[q] = -f_{m-1}[half - 1 - q], bot[q] = f_m[half + q]
-    let mut tops = vec![0i32; num_frames * half];
-    let mut bots = vec![0i32; num_frames * half];
+    // 1 + 2. Fused intra-block Princen-Bradley Givens folding & lapped ring shift with O(1) stack memory
+    let mut first_top = [0i32; FRAME_SAMPLES / 2];
+    let mut cur_top = [0i32; FRAME_SAMPLES / 2];
+    let mut cur_bot = [0i32; FRAME_SAMPLES / 2];
+
     for m in 0..num_frames {
         let base = m * n;
+        let mut mag_or = 0u32;
         for q in 0..half {
-            let mut x = samples[base + q];
-            let mut y = -samples[base + n - 1 - q];
-            tbl_long.window[q].forward(&mut x, &mut y);
-            tops[m * half + q] = x;
-            bots[m * half + q] = y;
+            let a = samples[base + q];
+            let b = samples[base + n - 1 - q].wrapping_neg();
+            cur_top[q] = a;
+            cur_bot[q] = b;
+            mag_or |= ((a ^ (a >> 31)) | (b ^ (b >> 31))) as u32;
+        }
+        if mag_or < (1u32 << 28) {
+            lift_slice_fwd_noflip_fast(&mut cur_top, &mut cur_bot, &tbl_long.win_s1, &tbl_long.win_s2);
+        } else {
+            lift_slice_fwd_noflip(&mut cur_top, &mut cur_bot, &tbl_long.win_s1, &tbl_long.win_s2);
+        }
+
+        // Write bots[m] into samples[m*n + half .. m*n + n]
+        samples[base + half..base + n].copy_from_slice(&cur_bot);
+
+        if m == 0 {
+            first_top = cur_top;
+        } else {
+            let prev_base = (m - 1) * n;
+            for q in 0..half {
+                samples[prev_base + half - 1 - q] = cur_top[q].wrapping_neg();
+            }
         }
     }
-
-    // 2. Lapped half-block shift (with orthogonal boundary closure for m = num_frames - 1)
-    for m in 0..num_frames {
-        let base = m * n;
-        for q in 0..half {
-            samples[base + half + q] = bots[m * half + q];
-        }
-        if m + 1 < num_frames {
-            for q in 0..half {
-                samples[base + half - 1 - q] = -tops[(m + 1) * half + q];
-            }
-        } else {
-            // Close the ring cleanly with tops[0] so every sample is paired 1-to-1 with zero expansion!
-            for q in 0..half {
-                samples[base + half - 1 - q] = -tops[q];
-            }
-        }
+    // Close the ring cleanly with first_top -> last frame's first half
+    let last_base = (num_frames - 1) * n;
+    for q in 0..half {
+        samples[last_base + half - 1 - q] = first_top[q].wrapping_neg();
     }
 
     // 3. Transform each folded frame with Long (1024) or 8xShort (128) reversible IntDCT-IV
@@ -421,7 +569,7 @@ pub fn int_mdct_cluster_forward(samples: &mut [i32], short_flags: &[bool]) {
     }
 }
 
-/// Exact bit-for-bit inverse of `int_mdct_cluster_forward`.
+/// Exact bit-for-bit inverse of `int_mdct_cluster_forward` (zero heap allocations).
 pub fn int_mdct_cluster_inverse(coeffs: &mut [i32], short_flags: &[bool]) {
     let n = FRAME_SAMPLES;
     let half = n / 2;
@@ -447,34 +595,48 @@ pub fn int_mdct_cluster_inverse(coeffs: &mut [i32], short_flags: &[bool]) {
         }
     }
 
-    // 2. Undo lapped half-block shift
-    let mut tops = vec![0i32; num_frames * half];
-    let mut bots = vec![0i32; num_frames * half];
-    for m in 0..num_frames {
-        let base = m * n;
-        for q in 0..half {
-            bots[m * half + q] = coeffs[base + half + q];
-        }
-        if m + 1 < num_frames {
-            for q in 0..half {
-                tops[(m + 1) * half + q] = -coeffs[base + half - 1 - q];
-            }
-        } else {
-            for q in 0..half {
-                tops[q] = -coeffs[base + half - 1 - q];
-            }
-        }
+    // 2 + 3. Fused inverse lapped shift & inverse Givens window folding in O(1) stack memory.
+    // Note: tops[0] comes from last frame's first half; tops[m] (m >= 1) comes from frame m-1's first half.
+    // Reading backward from m = num_frames - 1 down to 0 never overwrites an unread frame's first half
+    // except frame 0's needed tops[0] from last frame — so we capture tops[0] first!
+    let mut top0 = [0i32; FRAME_SAMPLES / 2];
+    let last_base = (num_frames - 1) * n;
+    for q in 0..half {
+        top0[q] = coeffs[last_base + half - 1 - q].wrapping_neg();
     }
 
-    // 3. Undo intra-block Givens window folding
-    for m in 0..num_frames {
+    let mut cur_top = [0i32; FRAME_SAMPLES / 2];
+    let mut cur_bot = [0i32; FRAME_SAMPLES / 2];
+
+    for m in (0..num_frames).rev() {
         let base = m * n;
+        let mut mag_or = 0u32;
+        if m == 0 {
+            for q in 0..half {
+                let a = top0[q];
+                let b = coeffs[base + half + q];
+                cur_top[q] = a;
+                cur_bot[q] = b;
+                mag_or |= ((a ^ (a >> 31)) | (b ^ (b >> 31))) as u32;
+            }
+        } else {
+            let prev_base = (m - 1) * n;
+            for q in 0..half {
+                let a = coeffs[prev_base + half - 1 - q].wrapping_neg();
+                let b = coeffs[base + half + q];
+                cur_top[q] = a;
+                cur_bot[q] = b;
+                mag_or |= ((a ^ (a >> 31)) | (b ^ (b >> 31))) as u32;
+            }
+        }
+        if mag_or < (1u32 << 28) {
+            lift_slice_inv_noflip_fast(&mut cur_top, &mut cur_bot, &tbl_long.win_s1, &tbl_long.win_s2);
+        } else {
+            lift_slice_inv_noflip(&mut cur_top, &mut cur_bot, &tbl_long.win_s1, &tbl_long.win_s2);
+        }
+        coeffs[base..base + half].copy_from_slice(&cur_top);
         for q in 0..half {
-            let mut x = tops[m * half + q];
-            let mut y = bots[m * half + q];
-            tbl_long.window[q].inverse(&mut x, &mut y);
-            coeffs[base + q] = x;
-            coeffs[base + n - 1 - q] = -y;
+            coeffs[base + n - 1 - q] = cur_bot[q].wrapping_neg();
         }
     }
 }
@@ -493,7 +655,6 @@ struct FloatDct4Tables {
     post_sin: Vec<f32>,
     fft_cos: Vec<f32>,
     fft_sin: Vec<f32>,
-    norm: f32,
 }
 
 impl FloatDct4Tables {
@@ -504,6 +665,8 @@ impl FloatDct4Tables {
             .map(|i| i.reverse_bits() >> (usize::BITS - bits))
             .collect();
 
+        let norm = (1.0 / (m as f64).sqrt()) as f32;
+
         let mut pre_cos = Vec::with_capacity(m);
         let mut pre_sin = Vec::with_capacity(m);
         for k in 0..m {
@@ -512,12 +675,13 @@ impl FloatDct4Tables {
             pre_sin.push(phi.sin() as f32);
         }
 
+        // Fold normalization factor `1/sqrt(M)` directly into post_cos / post_sin!
         let mut post_cos = Vec::with_capacity(m);
         let mut post_sin = Vec::with_capacity(m);
         for r in 0..m {
             let psi = PI * (r as f64) / (2.0 * m as f64);
-            post_cos.push(psi.cos() as f32);
-            post_sin.push(psi.sin() as f32);
+            post_cos.push((psi.cos() as f32) * norm);
+            post_sin.push((psi.sin() as f32) * norm);
         }
 
         let mut fft_cos = Vec::with_capacity(m);
@@ -542,62 +706,93 @@ impl FloatDct4Tables {
             post_sin,
             fft_cos,
             fft_sin,
-            norm: (1.0 / (m as f64).sqrt()) as f32,
         }
     }
 
-    /// Orthonormal self-inverse DCT-IV (`DCT4(DCT4(x)) == x`).
+    /// Orthonormal self-inverse DCT-IV (`DCT4(DCT4(x)) == x`), zero heap allocation & SIMD FFT.
     fn dct4(&self, buf: &mut [f32]) {
         debug_assert_eq!(buf.len(), self.n);
         let m = self.m;
-        let mut re = vec![0.0f32; m];
-        let mut im = vec![0.0f32; m];
+        let mut re = [0.0f32; FRAME_SAMPLES / 2];
+        let mut im = [0.0f32; FRAME_SAMPLES / 2];
+        let re = &mut re[..m];
+        let im = &mut im[..m];
 
+        // 1. Pre-rotation fused with bit-reversal scatter!
         for k in 0..m {
             let a = buf[2 * k];
             let b = -buf[self.n - 1 - 2 * k];
             let c = self.pre_cos[k];
             let s = self.pre_sin[k];
-            re[k] = a * c - b * s;
-            im[k] = a * s + b * c;
+            let dst = self.bitrev[k];
+            re[dst] = a * c - b * s;
+            im[dst] = a * s + b * c;
         }
 
-        for i in 0..m {
-            let j = self.bitrev[i];
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
+        // 2 + 3. Fused zero-multiply Radix-4 pass (combines half=1 & half=2 in a single memory pass!)
+        if m >= 4 {
+            for base in (0..m).step_by(4) {
+                let x0 = re[base];
+                let x1 = re[base + 1];
+                let x2 = re[base + 2];
+                let x3 = re[base + 3];
+                let y0 = im[base];
+                let y1 = im[base + 1];
+                let y2 = im[base + 2];
+                let y3 = im[base + 3];
+
+                let a0 = x0 + x1;
+                let a1 = x0 - x1;
+                let a2 = x2 + x3;
+                let a3 = x2 - x3;
+                let b0 = y0 + y1;
+                let b1 = y0 - y1;
+                let b2 = y2 + y3;
+                let b3 = y2 - y3;
+
+                re[base] = a0 + a2;
+                re[base + 2] = a0 - a2;
+                im[base] = b0 + b2;
+                im[base + 2] = b0 - b2;
+
+                re[base + 1] = a1 - b3;
+                re[base + 3] = a1 + b3;
+                im[base + 1] = b1 + a3;
+                im[base + 3] = b1 - a3;
+            }
+        } else {
+            for base in (0..m).step_by(2) {
+                let r0 = re[base];
+                let r1 = re[base + 1];
+                let i0 = im[base];
+                let i1 = im[base + 1];
+                re[base] = r0 + r1;
+                re[base + 1] = r0 - r1;
+                im[base] = i0 + i1;
+                im[base + 1] = i0 - i1;
             }
         }
 
-        let mut half = 1usize;
-        let mut tw = 0usize;
+        // 4. SIMD Radix-2 stages for half >= 4
+        let mut half = 4usize;
+        let mut tw = 3usize;
         while half < m {
             let step = half * 2;
+            let cos_slice = &self.fft_cos[tw..tw + half];
+            let sin_slice = &self.fft_sin[tw..tw + half];
             for base in (0..m).step_by(step) {
-                for j in 0..half {
-                    let i0 = base + j;
-                    let i1 = i0 + half;
-                    let c = self.fft_cos[tw + j];
-                    let s = self.fft_sin[tw + j];
-                    let tr = re[i1] * c - im[i1] * s;
-                    let ti = re[i1] * s + im[i1] * c;
-                    let r0 = re[i0];
-                    let m0 = im[i0];
-                    re[i0] = r0 + tr;
-                    im[i0] = m0 + ti;
-                    re[i1] = r0 - tr;
-                    im[i1] = m0 - ti;
-                }
+                let (r0, r1) = re[base..base + step].split_at_mut(half);
+                let (i0, i1) = im[base..base + step].split_at_mut(half);
+                fft_radix2_butterfly_slice(r0, i0, r1, i1, cos_slice, sin_slice);
             }
             tw += half;
             half = step;
         }
 
-        let scale = self.norm;
+        // 5. Post-rotation (norm already folded into post_cos/post_sin) and unpack
         for r in 0..m {
-            let u = re[r] * scale;
-            let v = im[r] * scale;
+            let u = re[r];
+            let v = im[r];
             let c = self.post_cos[r];
             let s = self.post_sin[r];
             buf[2 * r] = u * c - v * s;
@@ -621,7 +816,6 @@ impl FloatMdctWindows {
         let ns = SHORT_SAMPLES;
 
         // Smooth Princen-Bradley sine-squared window: sin(pi/2 * sin^2(pi*(i+0.5)/(2*L)))
-        // Gives steeper sidelobe suppression (-55dB+) than plain sine window for cleaner HF!
         let pb_slope = |len: usize| -> Vec<f32> {
             (0..2 * len)
                 .map(|i| {
@@ -635,11 +829,6 @@ impl FloatMdctWindows {
         let long = pb_slope(n);
         let short = pb_slope(ns);
 
-        // LongToShort (2048):
-        // [0..1024]: long left slope
-        // [1024..1472]: 1.0
-        // [1472..1600]: short right slope (short[128..256])
-        // [1600..2048]: 0.0
         let short_offset = n / 2 - ns / 2; // 448
         let mut long_to_short = vec![0.0f32; 2 * n];
         long_to_short[0..n].copy_from_slice(&long[0..n]);
@@ -648,11 +837,6 @@ impl FloatMdctWindows {
         }
         long_to_short[n + short_offset..n + short_offset + ns].copy_from_slice(&short[ns..2 * ns]);
 
-        // ShortToLong (2048):
-        // [0..448]: 0.0
-        // [448..576]: short left slope (short[0..128])
-        // [576..1024]: 1.0
-        // [1024..2048]: long right slope
         let mut short_to_long = vec![0.0f32; 2 * n];
         short_to_long[short_offset..short_offset + ns].copy_from_slice(&short[0..ns]);
         for v in &mut short_to_long[short_offset + ns..n] {
@@ -677,18 +861,7 @@ fn float_mdct_ctx() -> &'static FloatMdctWindows {
 }
 
 fn mdct_single(windowed_slice: &[f32], win: &[f32], dct: &FloatDct4Tables, out: &mut [f32]) {
-    let n = dct.n;
-    let half = n / 2;
-    for p in 0..half {
-        let u_a = windowed_slice[3 * half - 1 - p] * win[3 * half - 1 - p];
-        let u_b = windowed_slice[3 * half + p] * win[3 * half + p];
-        out[p] = -u_a - u_b;
-    }
-    for q in 0..half {
-        let u_c = windowed_slice[q] * win[q];
-        let u_d = windowed_slice[n - 1 - q] * win[n - 1 - q];
-        out[half + q] = u_c - u_d;
-    }
+    mdct_window_fold_simd(windowed_slice, win, out);
     dct.dct4(out);
 }
 
@@ -699,20 +872,11 @@ fn imdct_overlap_add_single(
     ola_slice: &mut [f32],
 ) {
     let n = dct.n;
-    let half = n / 2;
-    let mut f = spec.to_vec();
-    dct.dct4(&mut f);
-
-    for q in 0..half {
-        let v = f[half + q];
-        ola_slice[q] += v * win[q];
-        ola_slice[n - 1 - q] -= v * win[n - 1 - q];
-    }
-    for p in 0..half {
-        let v = -f[p];
-        ola_slice[3 * half - 1 - p] += v * win[3 * half - 1 - p];
-        ola_slice[3 * half + p] += v * win[3 * half + p];
-    }
+    let mut f = [0.0f32; FRAME_SAMPLES];
+    let f = &mut f[..n];
+    f.copy_from_slice(spec);
+    dct.dct4(f);
+    imdct_overlap_add_win_simd(f, win, ola_slice);
 }
 
 /// Forward floating-point MDCT for a 2048-sample frame (`pcm_2048`) producing 1024 coefficients.

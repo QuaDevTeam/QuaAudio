@@ -13,22 +13,33 @@
 //! - Two-pass global VBR rate solver matching user-requested `target_ratio` accurately.
 
 use crate::dsp::psycho::{
-    compute_band_tonality, compute_perceptual_step_offsets_temporal_db, dequantize_band_rms,
-    detect_transient_in_lookahead, plan_window_shapes, quantize_band_rms, LONG_BAND_EDGES,
-    NUM_BANDS, NUM_SHORT_BANDS, SHORT_BAND_EDGES,
+    compute_band_tonality, dequantize_band_rms, detect_transient_in_lookahead,
+    get_long_psycho_geom, get_short_psycho_geom, plan_window_shapes, quantize_band_rms,
+    LONG_BAND_EDGES, NUM_BANDS, NUM_SHORT_BANDS, SHORT_BAND_EDGES,
 };
 use crate::dsp::spatial::{
     decode_spatial_stereo, encode_spatial_stereo, itd_phase_lock_bin, restore_hf_fine_structure,
     BandSpatialParams,
 };
 use crate::dsp::transform::{float_imdct_overlap_add, float_mdct_frame, WindowShape};
-use crate::entropy::lz_solid::{solid_compress_multistream, solid_decompress_multistream};
+use crate::entropy::lz_solid::{
+    estimate_multistream_entropy_bytes, solid_compress, solid_compress_multistream,
+    solid_decompress_multistream,
+};
 use crate::entropy::rans::{emit_residual_band_subhdr, read_residual_band_subhdr};
 use crate::format::{
     crc32, read_varint, write_varint, zigzag_decode, zigzag_encode, BitReader, BitWriter,
     ClusterEntry, CodecMode, QaaHeader, QuaAudioError, SamplePrecision, DEFAULT_CLUSTER_FRAMES,
     FORMAT_VERSION, FRAME_SAMPLES, SHORT_BLOCKS_PER_FRAME, SHORT_SAMPLES,
 };
+use crate::parallel::par_collect;
+use crate::simd::{
+    dequantize_band_zigzag, interleave_stereo_clamp_f32, l1_dist_u8_32, quantize_band_zigzag,
+    scale_f32, sum_sq_f32,
+};
+
+/// `log2(10) / 20` so `10^(db * 0.05) == exp2(db * LOG2_10_DIV20)`.
+const LOG2_10_DIV20: f32 = 0.166_096_4;
 
 pub(crate) const LOSSY_CLUSTER_ZERO: u32 = 0x01;
 const DEAD_ZONE: f32 = 0.42;
@@ -141,9 +152,7 @@ pub(crate) fn analyze_lossy_track(
         }
     }
 
-    let mut wants_short = vec![false; num_frames];
-    let mut frame_silent = vec![false; num_frames];
-    for f in 0..num_frames {
+    let frame_flags: Vec<(bool, bool)> = par_collect(num_frames, |f| {
         let start = f * FRAME_SAMPLES;
         let end = start + 2 * FRAME_SAMPLES;
         let mut peak = 0.0f32;
@@ -160,32 +169,42 @@ pub(crate) fn analyze_lossy_track(
             }
         }
         if peak <= silence_thresh {
-            frame_silent[f] = true;
-        } else if transient {
-            wants_short[f] = true;
+            (true, false)
+        } else {
+            (false, transient)
         }
-    }
+    });
+    let frame_silent: Vec<bool> = frame_flags.iter().map(|x| x.0).collect();
+    let wants_short: Vec<bool> = frame_flags.iter().map(|x| x.1).collect();
 
     let shapes = plan_window_shapes(num_frames, &wants_short);
 
-    let mut spectra = vec![vec![[0.0f32; FRAME_SAMPLES]; ch]; num_frames];
-    let mut band_rms_q = vec![vec![Vec::new(); ch]; num_frames];
-    let mut band_tonality = vec![vec![Vec::new(); ch]; num_frames];
-    let mut spatial_params = vec![Vec::new(); num_frames];
+    struct AnalyzedFrame {
+        specs: Vec<[f32; FRAME_SAMPLES]>,
+        rms: Vec<Vec<u8>>,
+        ton: Vec<Vec<u8>>,
+        spatial: Vec<BandSpatialParams>,
+    }
 
-    for f in 0..num_frames {
+    let analyzed_frames: Vec<AnalyzedFrame> = par_collect(num_frames, |f| {
         if frame_silent[f] {
-            continue;
+            return AnalyzedFrame {
+                specs: vec![[0.0f32; FRAME_SAMPLES]; ch],
+                rms: vec![Vec::new(); ch],
+                ton: vec![Vec::new(); ch],
+                spatial: Vec::new(),
+            };
         }
         let shape = shapes[f];
         let start = f * FRAME_SAMPLES;
         let end = start + 2 * FRAME_SAMPLES;
+        let mut specs = vec![[0.0f32; FRAME_SAMPLES]; ch];
         for c in 0..ch {
-            float_mdct_frame(&chan_pcm[c][start..end], shape, &mut spectra[f][c]);
+            float_mdct_frame(&chan_pcm[c][start..end], shape, &mut specs[c]);
         }
 
-        if ch >= 2 {
-            let (left_slice, right_slice) = spectra[f].split_at_mut(1);
+        let spatial = if ch >= 2 {
+            let (left_slice, right_slice) = specs.split_at_mut(1);
             let left = &mut left_slice[0];
             let right = &mut right_slice[0];
             if shape == WindowShape::ShortEight {
@@ -200,15 +219,18 @@ pub(crate) fn analyze_lossy_track(
                         sample_rate,
                     ));
                 }
-                spatial_params[f] = sp;
+                sp
             } else {
-                spatial_params[f] =
-                    encode_spatial_stereo(left, right, &LONG_BAND_EDGES, sample_rate);
+                encode_spatial_stereo(left, right, &LONG_BAND_EDGES, sample_rate)
             }
-        }
+        } else {
+            Vec::new()
+        };
 
+        let mut rms = vec![Vec::new(); ch];
+        let mut ton = vec![Vec::new(); ch];
         for c in 0..ch {
-            let spec = &spectra[f][c];
+            let spec = &specs[c];
             if shape == WindowShape::ShortEight {
                 let mut rms_vec = Vec::with_capacity(SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS);
                 let mut ton_vec = Vec::with_capacity(SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS);
@@ -220,17 +242,15 @@ pub(crate) fn analyze_lossy_track(
                         let bs = SHORT_BAND_EDGES[b];
                         let be = SHORT_BAND_EDGES[b + 1];
                         let bins = &sub[bs..be];
-                        let rms = (bins.iter().map(|&x| x * x).sum::<f32>()
-                            / (bins.len().max(1) as f32))
-                            .sqrt();
-                        sub_rms[b] = quantize_band_rms(rms);
+                        let r = (sum_sq_f32(bins) / (bins.len().max(1) as f32)).sqrt();
+                        sub_rms[b] = quantize_band_rms(r);
                         sub_ton[b] = compute_band_tonality(bins);
                     }
                     rms_vec.extend_from_slice(&sub_rms);
                     ton_vec.extend_from_slice(&sub_ton);
                 }
-                band_rms_q[f][c] = rms_vec;
-                band_tonality[f][c] = ton_vec;
+                rms[c] = rms_vec;
+                ton[c] = ton_vec;
             } else {
                 let mut rms_vec = vec![0u8; NUM_BANDS];
                 let mut ton_vec = vec![0u8; NUM_BANDS];
@@ -238,16 +258,31 @@ pub(crate) fn analyze_lossy_track(
                     let bs = LONG_BAND_EDGES[b];
                     let be = LONG_BAND_EDGES[b + 1];
                     let bins = &spec[bs..be];
-                    let rms = (bins.iter().map(|&x| x * x).sum::<f32>()
-                        / (bins.len().max(1) as f32))
-                        .sqrt();
-                    rms_vec[b] = quantize_band_rms(rms);
+                    let r = (sum_sq_f32(bins) / (bins.len().max(1) as f32)).sqrt();
+                    rms_vec[b] = quantize_band_rms(r);
                     ton_vec[b] = compute_band_tonality(bins);
                 }
-                band_rms_q[f][c] = rms_vec;
-                band_tonality[f][c] = ton_vec;
+                rms[c] = rms_vec;
+                ton[c] = ton_vec;
             }
         }
+        AnalyzedFrame {
+            specs,
+            rms,
+            ton,
+            spatial,
+        }
+    });
+
+    let mut spectra = Vec::with_capacity(num_frames);
+    let mut band_rms_q = Vec::with_capacity(num_frames);
+    let mut band_tonality = Vec::with_capacity(num_frames);
+    let mut spatial_params = Vec::with_capacity(num_frames);
+    for af in analyzed_frames {
+        spectra.push(af.specs);
+        band_rms_q.push(af.rms);
+        band_tonality.push(af.ton);
+        spatial_params.push(af.spatial);
     }
 
     Ok(AnalyzedLossyTrack {
@@ -267,47 +302,71 @@ pub(crate) fn analyze_lossy_track(
     })
 }
 
-/// Encode analyzed lossy cluster `[f_start .. f_end)` at a given global VBR step `global_q_db`
-/// into homogeneous `(ctrl, quot, micro, rem)` sub-streams.
-pub(crate) fn pack_lossy_cluster_parts(
+struct PrepChanBlock {
+    f: usize,
+    c: usize,
+    is_short: bool,
+    prefix_start: usize,
+    prefix_end: usize,
+    /// `rms * exp2(msk[b] * LOG2_10_DIV20)` (`0.0` if band is silent); len 32 (Long) or 128 (ShortEight)
+    base_steps: Vec<f32>,
+}
+
+/// Precomputed `global_q_db`-invariant cluster state (control stream prefixes + Zwicker/temporal
+/// perceptual base quantization steps) so the VBR solver NEVER recomputes psychoacoustics, VQ
+/// searches, spatial/RMS/tonality deltas, or per-band `exp2` across rate-control iterations!
+pub(crate) struct PreparedLossyCluster {
+    all_zero: bool,
+    count: usize,
+    ch: usize,
+    ctrl_static: Vec<u8>,
+    blocks: Vec<PrepChanBlock>,
+    tail_start: usize,
+    tail_end: usize,
+}
+
+pub(crate) fn prepare_lossy_cluster(
     track: &AnalyzedLossyTrack,
     f_start: usize,
     f_end: usize,
-    global_q_db: f32,
     codebook: Option<&[[u8; NUM_BANDS]]>,
-) -> LossyClusterParts {
+) -> PreparedLossyCluster {
     let count = f_end - f_start;
+    let ch = track.channels;
     if (f_start..f_end).all(|f| track.frame_silent[f]) {
-        return LossyClusterParts {
-            flags: LOSSY_CLUSTER_ZERO,
-            ..Default::default()
+        return PreparedLossyCluster {
+            all_zero: true,
+            count,
+            ch,
+            ctrl_static: Vec::new(),
+            blocks: Vec::new(),
+            tail_start: 0,
+            tail_end: 0,
         };
     }
 
-    let ch = track.channels;
-    let mut parts = LossyClusterParts::default();
-    let mut rem_writer = BitWriter::with_capacity(count * ch * 32);
-
-    let q_code = (global_q_db * 4.0).round().clamp(-400.0, 400.0) as i16;
-    parts.ctrl.extend_from_slice(&q_code.to_le_bytes());
-    let actual_global_db = (q_code as f32) * 0.25;
-    write_varint(&mut parts.ctrl, count as u64);
+    let mut ctrl_static = Vec::with_capacity(count * ch * 64);
+    let mut blocks = Vec::with_capacity(count * ch);
+    write_varint(&mut ctrl_static, count as u64);
 
     let itd_long_bin = itd_phase_lock_bin(FRAME_SAMPLES, track.sample_rate);
     let itd_short_bin = itd_phase_lock_bin(SHORT_SAMPLES, track.sample_rate);
+    let geom_long = get_long_psycho_geom(track.sample_rate);
+    let geom_short = get_short_psycho_geom(track.sample_rate);
 
-    // Cluster-scoped temporal states (mirrored bit-for-bit in decode_lossy_cluster_from_parts)
     let mut prev_rms = vec![[0u8; NUM_BANDS]; ch];
     let mut prev_ton = vec![[0u8; NUM_BANDS]; ch];
     let mut prev_alpha = [0i8; NUM_BANDS];
     let mut prev_ortho = [0u8; NUM_BANDS];
     let mut post_mask_long = vec![[-120.0f32; NUM_BANDS]; ch];
     let mut post_mask_short = vec![[-120.0f32; NUM_SHORT_BANDS]; ch];
-    let mut zz_tmp = Vec::with_capacity(128);
+    let mut msk_long = [0.0f32; NUM_BANDS];
+    let mut msk_short = [0.0f32; NUM_SHORT_BANDS];
+    let mut pending_start = 0usize;
 
     for f in f_start..f_end {
         if track.frame_silent[f] {
-            parts.ctrl.push(1);
+            ctrl_static.push(1);
             for c in 0..ch {
                 prev_rms[c] = [0u8; NUM_BANDS];
                 prev_ton[c] = [0u8; NUM_BANDS];
@@ -320,9 +379,8 @@ pub(crate) fn pack_lossy_cluster_parts(
         }
         let shape = track.shapes[f];
         let hdr = (shape as u8) << 1;
-        parts.ctrl.push(hdr);
+        ctrl_static.push(hdr);
 
-        // Stereo spatial parameters (if ch >= 2)
         if ch >= 2 {
             let sp = &track.spatial_params[f];
             if shape == WindowShape::ShortEight {
@@ -334,8 +392,8 @@ pub(crate) fn pack_lossy_cluster_parts(
                             continue;
                         }
                         let p = sp[sb * NUM_SHORT_BANDS + b];
-                        parts.ctrl.push(zigzag_encode(p.alpha_q as i32) as u8);
-                        parts.ctrl.push(p.ortho_rms_q);
+                        ctrl_static.push(zigzag_encode(p.alpha_q as i32) as u8);
+                        ctrl_static.push(p.ortho_rms_q);
                     }
                 }
             } else {
@@ -346,8 +404,8 @@ pub(crate) fn pack_lossy_cluster_parts(
                     let p = sp[b];
                     let da = (p.alpha_q as i32) - (prev_alpha[b] as i32);
                     let do_q = (p.ortho_rms_q as i32) - (prev_ortho[b] as i32);
-                    write_varint(&mut parts.ctrl, zigzag_encode(da) as u64);
-                    write_varint(&mut parts.ctrl, zigzag_encode(do_q) as u64);
+                    write_varint(&mut ctrl_static, zigzag_encode(da) as u64);
+                    write_varint(&mut ctrl_static, zigzag_encode(do_q) as u64);
                     prev_alpha[b] = p.alpha_q;
                     prev_ortho[b] = p.ortho_rms_q;
                 }
@@ -355,7 +413,6 @@ pub(crate) fn pack_lossy_cluster_parts(
         }
 
         for c in 0..ch {
-            let spec = &track.spectra[f][c];
             let rms_q = &track.band_rms_q[f][c];
             let ton_q = &track.band_tonality[f][c];
             let is_side = ch >= 2 && c == 1;
@@ -364,98 +421,61 @@ pub(crate) fn pack_lossy_cluster_parts(
             if shape == WindowShape::ShortEight {
                 let mut last_r = 0i32;
                 for &r in rms_q {
-                    write_varint(&mut parts.ctrl, zigzag_encode((r as i32) - last_r) as u64);
+                    write_varint(&mut ctrl_static, zigzag_encode((r as i32) - last_r) as u64);
                     last_r = r as i32;
                 }
                 for pair in ton_q.chunks(2) {
                     let a = pair[0] & 0x07;
                     let b = if pair.len() > 1 { pair[1] & 0x07 } else { 0 };
-                    parts.ctrl.push(a | (b << 4));
+                    ctrl_static.push(a | (b << 4));
                 }
                 prev_rms[c] = [0u8; NUM_BANDS];
                 prev_ton[c] = [0u8; NUM_BANDS];
                 post_mask_long[c] = [-120.0f32; NUM_BANDS];
 
+                let mut base_steps = vec![0.0f32; SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS];
                 for sb in 0..SHORT_BLOCKS_PER_FRAME {
                     let sub_rms = &rms_q[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
                     let sub_ton = &ton_q[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
-                    let mut msk_db = compute_perceptual_step_offsets_temporal_db(
-                        &SHORT_BAND_EDGES,
+                    geom_short.compute_offsets_into(
                         sub_rms,
                         sub_ton,
-                        track.sample_rate,
-                        SHORT_SAMPLES,
                         &mut post_mask_short[c],
                         1.5,
+                        &mut msk_short,
                     );
-                    for m in &mut msk_db {
-                        *m += side_penalty;
-                    }
-
-                    let sub_spec = &spec[sb * SHORT_SAMPLES..(sb + 1) * SHORT_SAMPLES];
-                    let mut band_nz_mask = 0u16;
-                    let mut q_bands: [Vec<u32>; NUM_SHORT_BANDS] = Default::default();
-                    for b in 0..NUM_SHORT_BANDS {
-                        if sub_rms[b] == 0 {
-                            continue;
-                        }
-                        let rms = dequantize_band_rms(sub_rms[b]);
-                        let step_db = actual_global_db + msk_db[b];
-                        let step = (rms * 10.0f32.powf(step_db * 0.05)).max(1e-6);
-                        let inv_step = 1.0 / step;
-                        let bs = SHORT_BAND_EDGES[b];
-                        let be = SHORT_BAND_EDGES[b + 1];
-                        zz_tmp.clear();
-                        let mut any_nz = false;
-                        for &v in &sub_spec[bs..be] {
-                            let mag = v.abs() * inv_step;
-                            let qi = if mag <= DEAD_ZONE {
-                                0i32
-                            } else {
-                                let mag_q = (mag - DEAD_ZONE + 0.5).floor().min(32767.0) as i32;
-                                if v < 0.0 {
-                                    -mag_q
-                                } else {
-                                    mag_q
-                                }
-                            };
-                            if qi != 0 {
-                                any_nz = true;
-                            }
-                            zz_tmp.push(zigzag_encode(qi));
-                        }
-                        if any_nz {
-                            band_nz_mask |= 1u16 << b;
-                            q_bands[b] = zz_tmp.clone();
+                    if side_penalty != 0.0 {
+                        for m in &mut msk_short {
+                            *m += side_penalty;
                         }
                     }
-                    parts.ctrl.extend_from_slice(&band_nz_mask.to_le_bytes());
                     for b in 0..NUM_SHORT_BANDS {
-                        if (band_nz_mask & (1u16 << b)) == 0 {
-                            continue;
+                        if sub_rms[b] != 0 {
+                            let rms = dequantize_band_rms(sub_rms[b]);
+                            base_steps[sb * NUM_SHORT_BANDS + b] =
+                                rms * (msk_short[b] * LOG2_10_DIV20).exp2();
                         }
-                        emit_residual_band_subhdr(
-                            &q_bands[b],
-                            &mut parts.ctrl,
-                            &mut parts.quot,
-                            &mut parts.micro,
-                            &mut rem_writer,
-                        );
                     }
                 }
+                let prefix_end = ctrl_static.len();
+                blocks.push(PrepChanBlock {
+                    f,
+                    c,
+                    is_short: true,
+                    prefix_start: pending_start,
+                    prefix_end,
+                    base_steps,
+                });
+                pending_start = prefix_end;
             } else {
-                // Long / Bridge 32-band envelope coding (temporal delta OR bank VQ codebook)
                 let mut use_vq = None;
-                let temporal_cost: u32 = (0..NUM_BANDS)
-                    .map(|b| (rms_q[b] as i32 - prev_rms[c][b] as i32).unsigned_abs())
-                    .sum();
+                let rms_arr: &[u8; NUM_BANDS] = rms_q.as_slice().try_into().unwrap();
+                let temporal_cost = l1_dist_u8_32(rms_arr, &prev_rms[c]);
                 if let Some(cb) = codebook {
                     let mut best_id = 0usize;
                     let mut best_dist = u32::MAX;
                     for (id, cent) in cb.iter().enumerate() {
-                        let dist: u32 = (0..NUM_BANDS)
-                            .map(|b| (rms_q[b] as i32 - cent[b] as i32).unsigned_abs())
-                            .sum();
+                        let dist = l1_dist_u8_32(rms_arr, cent);
                         if dist < best_dist {
                             best_dist = dist;
                             best_id = id;
@@ -467,15 +487,15 @@ pub(crate) fn pack_lossy_cluster_parts(
                 }
 
                 if let Some(vq_idx) = use_vq {
-                    parts.ctrl.push(1); // Bank VQ Codebook + delta
-                    parts.ctrl.push(vq_idx);
+                    ctrl_static.push(1);
+                    ctrl_static.push(vq_idx);
                     let cent = &codebook.unwrap()[vq_idx as usize];
                     for b in 0..NUM_BANDS {
                         let d = (rms_q[b] as i32) - (cent[b] as i32);
-                        write_varint(&mut parts.ctrl, zigzag_encode(d) as u64);
+                        write_varint(&mut ctrl_static, zigzag_encode(d) as u64);
                     }
                 } else {
-                    parts.ctrl.push(0); // Temporal/inter-band delta
+                    ctrl_static.push(0);
                     for b in 0..NUM_BANDS {
                         let pred = if prev_rms[c][b] != 0 {
                             prev_rms[c][b] as i32
@@ -485,12 +505,11 @@ pub(crate) fn pack_lossy_cluster_parts(
                             0
                         };
                         let d = (rms_q[b] as i32) - pred;
-                        write_varint(&mut parts.ctrl, zigzag_encode(d) as u64);
+                        write_varint(&mut ctrl_static, zigzag_encode(d) as u64);
                     }
                 }
                 prev_rms[c].copy_from_slice(rms_q);
 
-                // Inter-frame delta tonality coding (omitting Side bands >= itd_long_bin)
                 let mut eff_ton = [0u8; NUM_BANDS];
                 for b in 0..NUM_BANDS {
                     if is_side && LONG_BAND_EDGES[b] >= itd_long_bin {
@@ -499,71 +518,127 @@ pub(crate) fn pack_lossy_cluster_parts(
                     } else {
                         let t = ton_q[b] & 0x07;
                         let dt = (t as i32) - (prev_ton[c][b] as i32);
-                        write_varint(&mut parts.ctrl, zigzag_encode(dt) as u64);
+                        write_varint(&mut ctrl_static, zigzag_encode(dt) as u64);
                         prev_ton[c][b] = t;
                         eff_ton[b] = t;
                     }
                 }
 
-                let mut msk_db = compute_perceptual_step_offsets_temporal_db(
-                    &LONG_BAND_EDGES,
+                geom_long.compute_offsets_into(
                     rms_q,
                     &eff_ton,
-                    track.sample_rate,
-                    FRAME_SAMPLES,
                     &mut post_mask_long[c],
                     7.5,
+                    &mut msk_long,
                 );
-                for (b, m) in msk_db.iter_mut().enumerate() {
-                    if is_side && LONG_BAND_EDGES[b] >= itd_long_bin {
-                        *m += side_penalty + 2.5;
-                    }
-                }
-
-                let mut band_nz_mask = 0u32;
-                let mut q_bands: [Vec<u32>; NUM_BANDS] = Default::default();
-                for b in 0..NUM_BANDS {
-                    if rms_q[b] == 0 {
-                        continue;
-                    }
-                    let rms = dequantize_band_rms(rms_q[b]);
-                    let step_db = actual_global_db + msk_db[b];
-                    let step = (rms * 10.0f32.powf(step_db * 0.05)).max(1e-6);
-                    let inv_step = 1.0 / step;
-                    let bs = LONG_BAND_EDGES[b];
-                    let be = LONG_BAND_EDGES[b + 1];
-                    zz_tmp.clear();
-                    let mut any_nz = false;
-                    for &v in &spec[bs..be] {
-                        let mag = v.abs() * inv_step;
-                        let qi = if mag <= DEAD_ZONE {
-                            0i32
-                        } else {
-                            let mag_q = (mag - DEAD_ZONE + 0.5).floor().min(32767.0) as i32;
-                            if v < 0.0 {
-                                -mag_q
-                            } else {
-                                mag_q
-                            }
-                        };
-                        if qi != 0 {
-                            any_nz = true;
+                if is_side {
+                    let add = side_penalty + 2.5;
+                    for b in 0..NUM_BANDS {
+                        if LONG_BAND_EDGES[b] >= itd_long_bin {
+                            msk_long[b] += add;
                         }
-                        zz_tmp.push(zigzag_encode(qi));
-                    }
-                    if any_nz {
-                        band_nz_mask |= 1u32 << b;
-                        q_bands[b] = zz_tmp.clone();
                     }
                 }
 
-                parts.ctrl.extend_from_slice(&band_nz_mask.to_le_bytes());
+                let mut base_steps = vec![0.0f32; NUM_BANDS];
                 for b in 0..NUM_BANDS {
-                    if (band_nz_mask & (1u32 << b)) == 0 {
+                    if rms_q[b] != 0 {
+                        let rms = dequantize_band_rms(rms_q[b]);
+                        base_steps[b] = rms * (msk_long[b] * LOG2_10_DIV20).exp2();
+                    }
+                }
+
+                let prefix_end = ctrl_static.len();
+                blocks.push(PrepChanBlock {
+                    f,
+                    c,
+                    is_short: false,
+                    prefix_start: pending_start,
+                    prefix_end,
+                    base_steps,
+                });
+                pending_start = prefix_end;
+            }
+        }
+    }
+
+    let tail_end = ctrl_static.len();
+    PreparedLossyCluster {
+        all_zero: false,
+        count,
+        ch,
+        ctrl_static,
+        blocks,
+        tail_start: pending_start,
+        tail_end,
+    }
+}
+
+/// Fast quantization + packing of a precomputed `PreparedLossyCluster` at any `global_q_db`
+/// (zero Zwicker spreading, zero VQ search, zero per-band `exp2`!).
+pub(crate) fn pack_prepared_lossy_cluster(
+    track: &AnalyzedLossyTrack,
+    prep: &PreparedLossyCluster,
+    global_q_db: f32,
+) -> LossyClusterParts {
+    if prep.all_zero {
+        return LossyClusterParts {
+            flags: LOSSY_CLUSTER_ZERO,
+            ..Default::default()
+        };
+    }
+
+    let mut parts = LossyClusterParts {
+        flags: 0,
+        ctrl: Vec::with_capacity(prep.ctrl_static.len() + prep.blocks.len() * 40 + 4),
+        quot: Vec::with_capacity(prep.count * prep.ch * 128),
+        micro: Vec::with_capacity(prep.count * prep.ch * 64),
+        rem: Vec::new(),
+    };
+    let mut rem_writer = BitWriter::with_capacity(prep.count * prep.ch * 32);
+
+    let q_code = (global_q_db * 4.0).round().clamp(-400.0, 400.0) as i16;
+    parts.ctrl.extend_from_slice(&q_code.to_le_bytes());
+    let actual_global_db = (q_code as f32) * 0.25;
+    let global_scale = (actual_global_db * LOG2_10_DIV20).exp2();
+    let mut q_flat = [0u32; FRAME_SAMPLES];
+
+    for blk in &prep.blocks {
+        parts
+            .ctrl
+            .extend_from_slice(&prep.ctrl_static[blk.prefix_start..blk.prefix_end]);
+        let spec = &track.spectra[blk.f][blk.c];
+        if blk.is_short {
+            for sb in 0..SHORT_BLOCKS_PER_FRAME {
+                let sub_spec = &spec[sb * SHORT_SAMPLES..(sb + 1) * SHORT_SAMPLES];
+                let base_sb = &blk.base_steps[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
+                let mut band_nz_mask = 0u16;
+                for b in 0..NUM_SHORT_BANDS {
+                    let bs_val = base_sb[b];
+                    if bs_val == 0.0 {
                         continue;
                     }
+                    let step = (bs_val * global_scale).max(1e-6);
+                    let bs = SHORT_BAND_EDGES[b];
+                    let be = SHORT_BAND_EDGES[b + 1];
+                    if quantize_band_zigzag(
+                        &sub_spec[bs..be],
+                        1.0 / step,
+                        DEAD_ZONE,
+                        &mut q_flat[bs..be],
+                    ) {
+                        band_nz_mask |= 1u16 << b;
+                    }
+                }
+                parts.ctrl.extend_from_slice(&band_nz_mask.to_le_bytes());
+                for b in 0..NUM_SHORT_BANDS {
+                    if (band_nz_mask & (1u16 << b)) == 0 {
+                        continue;
+                    }
+                    let bs = SHORT_BAND_EDGES[b];
+                    let be = SHORT_BAND_EDGES[b + 1];
                     emit_residual_band_subhdr(
-                        &q_bands[b],
+                        &q_flat[bs..be],
                         &mut parts.ctrl,
                         &mut parts.quot,
                         &mut parts.micro,
@@ -571,21 +646,75 @@ pub(crate) fn pack_lossy_cluster_parts(
                     );
                 }
             }
+        } else {
+            let mut band_nz_mask = 0u32;
+            for b in 0..NUM_BANDS {
+                let bs_val = blk.base_steps[b];
+                if bs_val == 0.0 {
+                    continue;
+                }
+                let step = (bs_val * global_scale).max(1e-6);
+                let bs = LONG_BAND_EDGES[b];
+                let be = LONG_BAND_EDGES[b + 1];
+                if quantize_band_zigzag(
+                    &spec[bs..be],
+                    1.0 / step,
+                    DEAD_ZONE,
+                    &mut q_flat[bs..be],
+                ) {
+                    band_nz_mask |= 1u32 << b;
+                }
+            }
+            parts.ctrl.extend_from_slice(&band_nz_mask.to_le_bytes());
+            for b in 0..NUM_BANDS {
+                if (band_nz_mask & (1u32 << b)) == 0 {
+                    continue;
+                }
+                let bs = LONG_BAND_EDGES[b];
+                let be = LONG_BAND_EDGES[b + 1];
+                emit_residual_band_subhdr(
+                    &q_flat[bs..be],
+                    &mut parts.ctrl,
+                    &mut parts.quot,
+                    &mut parts.micro,
+                    &mut rem_writer,
+                );
+            }
         }
     }
 
+    if prep.tail_start < prep.tail_end {
+        parts
+            .ctrl
+            .extend_from_slice(&prep.ctrl_static[prep.tail_start..prep.tail_end]);
+    }
     parts.rem = rem_writer.finish();
     parts
 }
 
-/// Solve optimal global VBR `global_q_db` to match `target_ratio` (`raw_pcm_bytes / target_ratio`).
-pub(crate) fn solve_vbr_global_q_db(
+/// Encode analyzed lossy cluster `[f_start .. f_end)` at a given global VBR step `global_q_db`
+/// into homogeneous `(ctrl, quot, micro, rem)` sub-streams.
+#[allow(dead_code)]
+pub(crate) fn pack_lossy_cluster_parts(
     track: &AnalyzedLossyTrack,
+    f_start: usize,
+    f_end: usize,
+    global_q_db: f32,
+    codebook: Option<&[[u8; NUM_BANDS]]>,
+) -> LossyClusterParts {
+    let prep = prepare_lossy_cluster(track, f_start, f_end, codebook);
+    pack_prepared_lossy_cluster(track, &prep, global_q_db)
+}
+
+/// Solve optimal global VBR `global_q_db` using precomputed cluster control/mask states and
+/// Safeguarded Log-Secant interpolation (typically 3-4 exact evaluations total).
+pub(crate) fn solve_vbr_global_q_db_prepared(
+    track: &AnalyzedLossyTrack,
+    preps: &[PreparedLossyCluster],
     target_ratio: f32,
     solid_clusters: bool,
-    codebook: Option<&[[u8; NUM_BANDS]]>,
 ) -> f32 {
-    if track.num_frames == 0 {
+    if track.num_frames == 0 || preps.is_empty() {
         return 0.0;
     }
     let bytes_per_sample = track.precision.bytes_per_sample().max(2);
@@ -597,48 +726,204 @@ pub(crate) fn solve_vbr_global_q_db(
     let target_bytes = ((raw_bytes as f64) / (target_ratio.max(1.05) as f64)).round() as usize;
     let payload_budget = target_bytes.saturating_sub(header_overhead).max(64);
 
-    let cluster_frames = DEFAULT_CLUSTER_FRAMES;
-    let num_clusters = (track.num_frames + cluster_frames - 1) / cluster_frames;
+    let num_clusters = preps.len();
     let step_c = (num_clusters / 4).max(1);
     let sample_indices: Vec<usize> = (0..num_clusters).step_by(step_c).collect();
+    let sampled_frames: usize = sample_indices.iter().map(|&i| preps[i].count).sum();
+    if sampled_frames == 0 {
+        return 0.0;
+    }
 
-    let eval_size = |q_db: f32| -> usize {
-        let mut sampled_bytes = 0usize;
-        let mut sampled_frames = 0usize;
-        for &c_idx in &sample_indices {
-            let fs = c_idx * cluster_frames;
-            let fe = (fs + cluster_frames).min(track.num_frames);
-            sampled_frames += fe - fs;
-            let parts = pack_lossy_cluster_parts(track, fs, fe, q_db, codebook);
+    let lz_win = if solid_clusters { 65_536 } else { 4096 };
+
+    // Fast entropy-only size estimate over precomputed clusters (zero psycho/VQ/exp2/LZ77/rANS encode!)
+    let eval_entropy = |q_db: f32| -> usize {
+        let sizes: Vec<usize> = par_collect(sample_indices.len(), |idx| {
+            let c_idx = sample_indices[idx];
+            let parts = pack_prepared_lossy_cluster(track, &preps[c_idx], q_db);
             if (parts.flags & LOSSY_CLUSTER_ZERO) != 0 {
-                sampled_bytes += 20;
+                20
             } else {
+                let ent =
+                    estimate_multistream_entropy_bytes(&[&parts.ctrl, &parts.quot, &parts.micro]);
+                24 + ent + parts.rem.len()
+            }
+        });
+        let sampled_bytes: usize = sizes.into_iter().sum();
+        (sampled_bytes * track.num_frames) / sampled_frames
+    };
+
+    // Exact solid-compressed size in parallel over sampled clusters & sub-streams
+    let eval_exact = |q_db: f32| -> (usize, usize) {
+        let per_c: Vec<(usize, usize)> = par_collect(sample_indices.len(), |idx| {
+            let c_idx = sample_indices[idx];
+            let parts = pack_prepared_lossy_cluster(track, &preps[c_idx], q_db);
+            if (parts.flags & LOSSY_CLUSTER_ZERO) != 0 {
+                (20, 20)
+            } else {
+                let ent =
+                    estimate_multistream_entropy_bytes(&[&parts.ctrl, &parts.quot, &parts.micro]);
                 let comp = solid_compress_multistream(
                     &[&parts.ctrl, &parts.quot, &parts.micro],
-                    if solid_clusters { 65_536 } else { 4096 },
+                    lz_win,
                 );
-                sampled_bytes += 24 + comp.len() + parts.rem.len();
+                (24 + comp.len() + parts.rem.len(), 24 + ent + parts.rem.len())
             }
+        });
+        let mut sampled_exact = 0usize;
+        let mut sampled_ent = 0usize;
+        for (ex, en) in per_c {
+            sampled_exact += ex;
+            sampled_ent += en;
         }
-        if sampled_frames == 0 {
-            0
-        } else {
-            (sampled_bytes * track.num_frames) / sampled_frames
-        }
+        (
+            (sampled_exact * track.num_frames) / sampled_frames,
+            (sampled_ent * track.num_frames) / sampled_frames,
+        )
     };
+
+    // Stage 1: Single calibration probe + 7 ultra-fast entropy bisection steps
+    let q_init = if target_ratio <= 6.0 {
+        -6.0f32
+    } else if target_ratio <= 10.0 {
+        4.0f32
+    } else if target_ratio <= 16.0 {
+        12.0f32
+    } else {
+        20.0f32
+    };
+    let (exact_init, ent_init) = eval_exact(q_init);
+    let lz_ratio = if ent_init > 0 {
+        (exact_init as f64 / ent_init as f64).clamp(0.35, 1.05)
+    } else {
+        0.85
+    };
+    let ent_budget = ((payload_budget as f64) / lz_ratio).round() as usize;
 
     let mut lo = -36.0f32;
     let mut hi = 52.0f32;
-    for _ in 0..11 {
-        let mid = 0.5 * (lo + hi);
-        let est = eval_size(mid);
-        if est > payload_budget {
+    let mut sz_lo: Option<usize> = None;
+    let mut sz_hi: Option<usize> = None;
+    if exact_init > payload_budget {
+        lo = q_init;
+        sz_lo = Some(exact_init);
+    } else {
+        hi = q_init;
+        sz_hi = Some(exact_init);
+    }
+    let mut elo = lo;
+    let mut ehi = hi;
+    for _ in 0..7 {
+        let mid = 0.5 * (elo + ehi);
+        let est = eval_entropy(mid);
+        if est > ent_budget {
+            elo = mid;
+        } else {
+            ehi = mid;
+        }
+    }
+    let q_est = (0.5 * (elo + ehi)).clamp(lo, hi);
+
+    // Stage 2: Exact probe at q_est + Safeguarded Log-Secant refinement (~2-3 exact evals total!)
+    let tol = (payload_budget / 100).max(64);
+    let (exact_est, _) = eval_exact(q_est);
+    if exact_est.abs_diff(payload_budget) <= tol {
+        return q_est;
+    }
+
+    let mut step = 4.0f32;
+    if exact_est > payload_budget {
+        lo = q_est;
+        sz_lo = Some(exact_est);
+        if sz_hi.is_none() || hi - lo > 8.0 {
+            let mut probe = (q_est + step).min(hi);
+            while probe < hi {
+                let (sz, _) = eval_exact(probe);
+                if sz.abs_diff(payload_budget) <= tol {
+                    return probe;
+                }
+                if sz <= payload_budget {
+                    hi = probe;
+                    sz_hi = Some(sz);
+                    break;
+                }
+                lo = probe;
+                sz_lo = Some(sz);
+                step *= 2.0;
+                probe = (probe + step).min(hi);
+            }
+        }
+    } else {
+        hi = q_est;
+        sz_hi = Some(exact_est);
+        if sz_lo.is_none() || hi - lo > 8.0 {
+            let mut probe = (q_est - step).max(lo);
+            while probe > lo {
+                let (sz, _) = eval_exact(probe);
+                if sz.abs_diff(payload_budget) <= tol {
+                    return probe;
+                }
+                if sz > payload_budget {
+                    lo = probe;
+                    sz_lo = Some(sz);
+                    break;
+                }
+                hi = probe;
+                sz_hi = Some(sz);
+                step *= 2.0;
+                probe = (probe - step).max(lo);
+            }
+        }
+    }
+
+    for _ in 0..5 {
+        if hi - lo <= 0.35 {
+            break;
+        }
+        let mid = match (sz_lo, sz_hi) {
+            (Some(sl), Some(sh)) if sl > sh && sh > 0 => {
+                let l_sl = (sl as f64).ln();
+                let l_sh = (sh as f64).ln();
+                let l_tgt = (payload_budget as f64).ln();
+                let t = ((l_sl - l_tgt) / (l_sl - l_sh).max(1e-6)).clamp(0.2, 0.8);
+                lo + (hi - lo) * (t as f32)
+            }
+            _ => 0.5 * (lo + hi),
+        };
+        let (sz, _) = eval_exact(mid);
+        if sz.abs_diff(payload_budget) <= tol {
+            return mid;
+        }
+        if sz > payload_budget {
             lo = mid;
+            sz_lo = Some(sz);
         } else {
             hi = mid;
+            sz_hi = Some(sz);
         }
     }
     0.5 * (lo + hi)
+}
+
+#[allow(dead_code)]
+pub(crate) fn solve_vbr_global_q_db(
+    track: &AnalyzedLossyTrack,
+    target_ratio: f32,
+    solid_clusters: bool,
+    codebook: Option<&[[u8; NUM_BANDS]]>,
+) -> f32 {
+    let cluster_frames = DEFAULT_CLUSTER_FRAMES;
+    let num_clusters = if track.num_frames == 0 {
+        0
+    } else {
+        (track.num_frames + cluster_frames - 1) / cluster_frames
+    };
+    let preps: Vec<PreparedLossyCluster> = par_collect(num_clusters, |c_idx| {
+        let fs = c_idx * cluster_frames;
+        let fe = (fs + cluster_frames).min(track.num_frames);
+        prepare_lossy_cluster(track, fs, fe, codebook)
+    });
+    solve_vbr_global_q_db_prepared(track, &preps, target_ratio, solid_clusters)
 }
 
 pub fn encode_lossy_vbr_qaa(
@@ -651,7 +936,6 @@ pub fn encode_lossy_vbr_qaa(
 ) -> Result<Vec<u8>, QuaAudioError> {
     let ratio = target_ratio.clamp(1.2, 64.0);
     let track = analyze_lossy_track(interleaved_f32, channels, sample_rate, precision)?;
-    let q_db = solve_vbr_global_q_db(&track, ratio, solid_clusters, None);
 
     let cluster_frames = DEFAULT_CLUSTER_FRAMES;
     let num_clusters = if track.num_frames == 0 {
@@ -660,22 +944,62 @@ pub fn encode_lossy_vbr_qaa(
         (track.num_frames + cluster_frames - 1) / cluster_frames
     };
 
+    // Prepare global_q_db-invariant cluster states ONCE and reuse for both VBR solve & final encode!
+    let preps: Vec<PreparedLossyCluster> = par_collect(num_clusters, |c_idx| {
+        let fs = c_idx * cluster_frames;
+        let fe = (fs + cluster_frames).min(track.num_frames);
+        prepare_lossy_cluster(&track, fs, fe, None)
+    });
+    let q_db = solve_vbr_global_q_db_prepared(&track, &preps, ratio, solid_clusters);
+
+    let window = if solid_clusters { 262_144 } else { 4096 };
+    let parts_vec: Vec<LossyClusterParts> = par_collect(num_clusters, |c_idx| {
+        pack_prepared_lossy_cluster(&track, &preps[c_idx], q_db)
+    });
+
+    // Flatten all (cluster, stream) compression jobs into ONE parallel fan-out!
+    let mut comp_jobs: Vec<(usize, u8)> = Vec::with_capacity(num_clusters * 3);
+    for (c_idx, parts) in parts_vec.iter().enumerate() {
+        if (parts.flags & LOSSY_CLUSTER_ZERO) == 0 {
+            comp_jobs.push((c_idx, 0));
+            comp_jobs.push((c_idx, 1));
+            comp_jobs.push((c_idx, 2));
+        }
+    }
+    let comp_results: Vec<Vec<u8>> = par_collect(comp_jobs.len(), |j| {
+        let (c_idx, sid) = comp_jobs[j];
+        let parts = &parts_vec[c_idx];
+        let src: &[u8] = match sid {
+            0 => &parts.ctrl,
+            1 => &parts.quot,
+            _ => &parts.micro,
+        };
+        solid_compress(src, window)
+    });
+    let mut comp_per_cluster: Vec<[Vec<u8>; 3]> = (0..num_clusters)
+        .map(|_| [Vec::new(), Vec::new(), Vec::new()])
+        .collect();
+    for ((c_idx, sid), bytes) in comp_jobs.into_iter().zip(comp_results.into_iter()) {
+        comp_per_cluster[c_idx][sid as usize] = bytes;
+    }
+
     let mut entries = Vec::with_capacity(num_clusters);
     let mut payloads = Vec::with_capacity(num_clusters);
-    let window = if solid_clusters { 262_144 } else { 4096 };
-
     for c_idx in 0..num_clusters {
         let fs = c_idx * cluster_frames;
         let fe = (fs + cluster_frames).min(track.num_frames);
-        let parts = pack_lossy_cluster_parts(&track, fs, fe, q_db, None);
+        let parts = &parts_vec[c_idx];
         let payload = if (parts.flags & LOSSY_CLUSTER_ZERO) != 0 {
             Vec::new()
         } else {
-            let comp =
-                solid_compress_multistream(&[&parts.ctrl, &parts.quot, &parts.micro], window);
-            let mut p = Vec::with_capacity(comp.len() + parts.rem.len() + 10);
-            write_varint(&mut p, comp.len() as u64);
-            p.extend_from_slice(&comp);
+            let [c0, c1, c2] = &comp_per_cluster[c_idx];
+            let comp_len = 1 + c0.len() + c1.len() + c2.len();
+            let mut p = Vec::with_capacity(comp_len + parts.rem.len() + 12);
+            write_varint(&mut p, comp_len as u64);
+            write_varint(&mut p, 3);
+            p.extend_from_slice(c0);
+            p.extend_from_slice(c1);
+            p.extend_from_slice(c2);
             write_varint(&mut p, parts.rem.len() as u64);
             p.extend_from_slice(&parts.rem);
             p
@@ -772,9 +1096,10 @@ pub fn decode_lossy_vbr_qaa(bytes: &[u8], header: &QaaHeader) -> Result<Vec<f32>
     let num_blocks = (active_samples + FRAME_SAMPLES - 1) / FRAME_SAMPLES;
     let total_frames = num_blocks + 1;
     let ola_len = (total_frames + 1) * FRAME_SAMPLES;
-    let mut ola = vec![vec![0.0f32; ola_len]; ch];
-    let mut frame_cursor = 0usize;
 
+    // Pre-slice cluster payloads and frame cursors so all clusters decode in parallel!
+    let mut cluster_jobs: Vec<(&[u8], u32, usize, usize)> = Vec::with_capacity(num_clusters);
+    let mut frame_cursor = 0usize;
     for entry in &entries {
         let c_len = entry.compressed_size as usize;
         if pos + c_len > bytes.len() {
@@ -784,52 +1109,127 @@ pub fn decode_lossy_vbr_qaa(bytes: &[u8], header: &QaaHeader) -> Result<Vec<f32>
         }
         let payload = &bytes[pos..pos + c_len];
         pos += c_len;
-
         let frames_in_cluster = (entry.sample_count as usize) / FRAME_SAMPLES;
-        if (entry.flags & LOSSY_CLUSTER_ZERO) != 0 {
-            frame_cursor += frames_in_cluster;
-            continue;
-        }
-
-        let mut p = 0usize;
-        let comp_len = read_varint(payload, &mut p)? as usize;
-        if p + comp_len > payload.len() {
-            return Err(QuaAudioError::CorruptedStream(
-                "truncated lossy multistream block".into(),
-            ));
-        }
-        let mut cpos = 0usize;
-        let streams = solid_decompress_multistream(&payload[p..p + comp_len], &mut cpos, 3)?;
-        p += comp_len;
-
-        let rem_len = read_varint(payload, &mut p)? as usize;
-        if p + rem_len > payload.len() {
-            return Err(QuaAudioError::CorruptedStream(
-                "truncated lossy remainder stream".into(),
-            ));
-        }
-        let rem_bytes = &payload[p..p + rem_len];
-
-        decode_lossy_cluster_from_parts(
-            &streams[0],
-            &streams[1],
-            &streams[2],
-            rem_bytes,
-            ch,
-            header.sample_rate,
-            frame_cursor,
-            None,
-            &mut ola,
-        )?;
+        cluster_jobs.push((payload, entry.flags, frame_cursor, frames_in_cluster));
         frame_cursor += frames_in_cluster;
+    }
+
+    let mut ola = vec![vec![0.0f32; ola_len]; ch];
+    if cluster_jobs.len() > 1 {
+        let decoded: Vec<Result<Option<(usize, Vec<Vec<f32>>)>, QuaAudioError>> =
+            par_collect(cluster_jobs.len(), |idx| {
+                let (payload, flags, base_frame, frames_in_cluster) = cluster_jobs[idx];
+                if (flags & LOSSY_CLUSTER_ZERO) != 0 || frames_in_cluster == 0 {
+                    return Ok(None);
+                }
+                let mut p = 0usize;
+                let comp_len = read_varint(payload, &mut p)? as usize;
+                if p + comp_len > payload.len() {
+                    return Err(QuaAudioError::CorruptedStream(
+                        "truncated lossy multistream block".into(),
+                    ));
+                }
+                let mut cpos = 0usize;
+                let streams =
+                    solid_decompress_multistream(&payload[p..p + comp_len], &mut cpos, 3)?;
+                p += comp_len;
+                let rem_len = read_varint(payload, &mut p)? as usize;
+                if p + rem_len > payload.len() {
+                    return Err(QuaAudioError::CorruptedStream(
+                        "truncated lossy remainder stream".into(),
+                    ));
+                }
+                let rem_bytes = &payload[p..p + rem_len];
+                let local_len = (frames_in_cluster + 1) * FRAME_SAMPLES;
+                let mut local_ola = vec![vec![0.0f32; local_len]; ch];
+                decode_lossy_cluster_with_offset(
+                    &streams[0],
+                    &streams[1],
+                    &streams[2],
+                    rem_bytes,
+                    ch,
+                    header.sample_rate,
+                    base_frame,
+                    base_frame,
+                    None,
+                    &mut local_ola,
+                )?;
+                Ok(Some((base_frame, local_ola)))
+            });
+
+        // Assemble cluster OLA buffers (only 1024-sample boundary overlaps need addition!)
+        for item in decoded {
+            if let Some((base_frame, local_ola)) = item? {
+                let start = base_frame * FRAME_SAMPLES;
+                for c in 0..ch {
+                    let src = &local_ola[c];
+                    let max_copy = src.len().min(ola_len.saturating_sub(start));
+                    let dst = &mut ola[c][start..start + max_copy];
+                    // First 1024 samples overlap previous cluster's tail; remainder is fresh
+                    let ov = max_copy.min(FRAME_SAMPLES);
+                    for i in 0..ov {
+                        dst[i] += src[i];
+                    }
+                    if max_copy > ov {
+                        dst[ov..max_copy].copy_from_slice(&src[ov..max_copy]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (payload, flags, base_frame, _) in cluster_jobs {
+            if (flags & LOSSY_CLUSTER_ZERO) != 0 {
+                continue;
+            }
+            let mut p = 0usize;
+            let comp_len = read_varint(payload, &mut p)? as usize;
+            if p + comp_len > payload.len() {
+                return Err(QuaAudioError::CorruptedStream(
+                    "truncated lossy multistream block".into(),
+                ));
+            }
+            let mut cpos = 0usize;
+            let streams = solid_decompress_multistream(&payload[p..p + comp_len], &mut cpos, 3)?;
+            p += comp_len;
+            let rem_len = read_varint(payload, &mut p)? as usize;
+            if p + rem_len > payload.len() {
+                return Err(QuaAudioError::CorruptedStream(
+                    "truncated lossy remainder stream".into(),
+                ));
+            }
+            let rem_bytes = &payload[p..p + rem_len];
+            decode_lossy_cluster_from_parts(
+                &streams[0],
+                &streams[1],
+                &streams[2],
+                rem_bytes,
+                ch,
+                header.sample_rate,
+                base_frame,
+                None,
+                &mut ola,
+            )?;
+        }
     }
 
     let lead = header.leading_silent_samples as usize;
     let mut out = vec![0.0f32; total_samples * ch];
-    for i in 0..active_samples {
-        let dst_base = (lead + i) * ch;
-        for c in 0..ch {
-            out[dst_base + c] = ola[c][FRAME_SAMPLES + i].clamp(-1.0, 1.0);
+    if ch == 2 {
+        interleave_stereo_clamp_f32(
+            &ola[0][FRAME_SAMPLES..FRAME_SAMPLES + active_samples],
+            &ola[1][FRAME_SAMPLES..FRAME_SAMPLES + active_samples],
+            &mut out[lead * 2..(lead + active_samples) * 2],
+        );
+    } else if ch == 1 {
+        for i in 0..active_samples {
+            out[lead + i] = ola[0][FRAME_SAMPLES + i].clamp(-1.0, 1.0);
+        }
+    } else {
+        for i in 0..active_samples {
+            let dst_base = (lead + i) * ch;
+            for c in 0..ch {
+                out[dst_base + c] = ola[c][FRAME_SAMPLES + i].clamp(-1.0, 1.0);
+            }
         }
     }
     Ok(out)
@@ -889,6 +1289,8 @@ pub(crate) fn decode_lossy_cluster_with_offset(
 
     let itd_long_bin = itd_phase_lock_bin(FRAME_SAMPLES, sample_rate);
     let itd_short_bin = itd_phase_lock_bin(SHORT_SAMPLES, sample_rate);
+    let geom_long = get_long_psycho_geom(sample_rate);
+    let geom_short = get_short_psycho_geom(sample_rate);
 
     let mut prev_rms = vec![[0u8; NUM_BANDS]; ch];
     let mut prev_ton = vec![[0u8; NUM_BANDS]; ch];
@@ -896,7 +1298,13 @@ pub(crate) fn decode_lossy_cluster_with_offset(
     let mut prev_ortho = [0u8; NUM_BANDS];
     let mut post_mask_long = vec![[-120.0f32; NUM_BANDS]; ch];
     let mut post_mask_short = vec![[-120.0f32; NUM_SHORT_BANDS]; ch];
-    let mut zz_buf = vec![0u32; 128];
+    let mut zz_buf = [0u32; 128];
+    let mut msk_long = [0.0f32; NUM_BANDS];
+    let mut msk_short = [0.0f32; NUM_SHORT_BANDS];
+    let mut sp_stack = [BandSpatialParams::default(); SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS];
+    let mut rms_short_stack = [0u8; SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS];
+    let mut ton_short_stack = [0u8; SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS];
+    let mut frame_specs = vec![[0.0f32; FRAME_SAMPLES]; ch];
 
     for rel_f in 0..count {
         let f_idx = base_frame_idx + rel_f;
@@ -920,15 +1328,11 @@ pub(crate) fn decode_lossy_cluster_with_offset(
         }
         let shape = WindowShape::from_u8(hdr >> 1);
 
-        let mut sp_params = Vec::new();
         if ch >= 2 {
             if shape == WindowShape::ShortEight {
                 prev_alpha = [0i8; NUM_BANDS];
                 prev_ortho = [0u8; NUM_BANDS];
-                sp_params.resize(
-                    SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS,
-                    BandSpatialParams::default(),
-                );
+                sp_stack.fill(BandSpatialParams::default());
                 for sb in 0..SHORT_BLOCKS_PER_FRAME {
                     for b in 0..NUM_SHORT_BANDS {
                         if SHORT_BAND_EDGES[b] < itd_short_bin {
@@ -942,14 +1346,14 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                         let alpha_q = zigzag_decode(ctrl[cpos] as u32).clamp(-64, 64) as i8;
                         let ortho_rms_q = ctrl[cpos + 1];
                         cpos += 2;
-                        sp_params[sb * NUM_SHORT_BANDS + b] = BandSpatialParams {
+                        sp_stack[sb * NUM_SHORT_BANDS + b] = BandSpatialParams {
                             alpha_q,
                             ortho_rms_q,
                         };
                     }
                 }
             } else {
-                sp_params.resize(NUM_BANDS, BandSpatialParams::default());
+                sp_stack[..NUM_BANDS].fill(BandSpatialParams::default());
                 for b in 0..NUM_BANDS {
                     if LONG_BAND_EDGES[b] < itd_long_bin {
                         continue;
@@ -960,7 +1364,7 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                     let ortho_rms_q = ((prev_ortho[b] as i32) + do_q).clamp(0, 255) as u8;
                     prev_alpha[b] = alpha_q;
                     prev_ortho[b] = ortho_rms_q;
-                    sp_params[b] = BandSpatialParams {
+                    sp_stack[b] = BandSpatialParams {
                         alpha_q,
                         ortho_rms_q,
                     };
@@ -968,7 +1372,9 @@ pub(crate) fn decode_lossy_cluster_with_offset(
             }
         }
 
-        let mut frame_specs = vec![[0.0f32; FRAME_SAMPLES]; ch];
+        for fs in &mut frame_specs {
+            fs.fill(0.0);
+        }
         let mut rng_state = 0xA53C_9E17u32 ^ ((f_idx as u32).wrapping_mul(0x9E37_79B9));
 
         for c in 0..ch {
@@ -977,9 +1383,8 @@ pub(crate) fn decode_lossy_cluster_with_offset(
 
             if shape == WindowShape::ShortEight {
                 let total_b = SHORT_BLOCKS_PER_FRAME * NUM_SHORT_BANDS;
-                let mut rms_q = vec![0u8; total_b];
                 let mut last_r = 0i32;
-                for slot in &mut rms_q {
+                for slot in &mut rms_short_stack[..total_b] {
                     let d = zigzag_decode(read_varint(ctrl, &mut cpos)? as u32);
                     last_r = (last_r + d).clamp(0, 255);
                     *slot = last_r as u8;
@@ -989,11 +1394,10 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                         "EOF reading short tonality".into(),
                     ));
                 }
-                let mut ton_q = vec![0u8; total_b];
                 for i in 0..(total_b / 2) {
                     let packed = ctrl[cpos + i];
-                    ton_q[2 * i] = packed & 0x07;
-                    ton_q[2 * i + 1] = (packed >> 4) & 0x07;
+                    ton_short_stack[2 * i] = packed & 0x07;
+                    ton_short_stack[2 * i + 1] = (packed >> 4) & 0x07;
                 }
                 cpos += total_b / 2;
                 prev_rms[c] = [0u8; NUM_BANDS];
@@ -1001,19 +1405,19 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                 post_mask_long[c] = [-120.0f32; NUM_BANDS];
 
                 for sb in 0..SHORT_BLOCKS_PER_FRAME {
-                    let sub_rms = &rms_q[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
-                    let sub_ton = &ton_q[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
-                    let mut msk_db = compute_perceptual_step_offsets_temporal_db(
-                        &SHORT_BAND_EDGES,
+                    let sub_rms = &rms_short_stack[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
+                    let sub_ton = &ton_short_stack[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
+                    geom_short.compute_offsets_into(
                         sub_rms,
                         sub_ton,
-                        sample_rate,
-                        SHORT_SAMPLES,
                         &mut post_mask_short[c],
                         1.5,
+                        &mut msk_short,
                     );
-                    for m in &mut msk_db {
-                        *m += side_penalty;
+                    if side_penalty != 0.0 {
+                        for m in &mut msk_short {
+                            *m += side_penalty;
+                        }
                     }
                     if cpos + 2 > ctrl.len() {
                         return Err(QuaAudioError::CorruptedStream(
@@ -1044,14 +1448,9 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                             &mut zz_buf[..len],
                         )?;
                         let rms = dequantize_band_rms(sub_rms[b]);
-                        let step = (rms * 10.0f32.powf((global_q_db + msk_db[b]) * 0.05)).max(1e-6);
-                        for i in 0..len {
-                            let qi = zigzag_decode(zz_buf[i]);
-                            if qi != 0 {
-                                let mag = (qi.abs() as f32 - 0.5 + DEAD_ZONE) * step;
-                                sub_spec[bs + i] = if qi < 0 { -mag } else { mag };
-                            }
-                        }
+                        let step =
+                            (rms * ((global_q_db + msk_short[b]) * LOG2_10_DIV20).exp2()).max(1e-6);
+                        dequantize_band_zigzag(&zz_buf[..len], step, DEAD_ZONE, &mut sub_spec[bs..be]);
                     }
 
                     if !is_side {
@@ -1071,14 +1470,12 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                             if bs >= itd_short_bin || sub_rms[b] == 0 {
                                 continue;
                             }
-                            let cur_sq: f32 = sub_spec[bs..be].iter().map(|&v| v * v).sum();
+                            let cur_sq = sum_sq_f32(&sub_spec[bs..be]);
                             if cur_sq > 1e-12 {
                                 let tgt = dequantize_band_rms(sub_rms[b]);
                                 let tgt_sq = tgt * tgt * ((be - bs) as f32);
                                 let g = (tgt_sq / cur_sq).sqrt().clamp(0.5, 2.0);
-                                for v in &mut sub_spec[bs..be] {
-                                    *v *= g;
-                                }
+                                scale_f32(&mut sub_spec[bs..be], g);
                             }
                         }
                     }
@@ -1135,18 +1532,19 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                     }
                 }
 
-                let mut msk_db = compute_perceptual_step_offsets_temporal_db(
-                    &LONG_BAND_EDGES,
+                geom_long.compute_offsets_into(
                     &rms_q,
                     &eff_ton,
-                    sample_rate,
-                    FRAME_SAMPLES,
                     &mut post_mask_long[c],
                     7.5,
+                    &mut msk_long,
                 );
-                for (b, m) in msk_db.iter_mut().enumerate() {
-                    if is_side && LONG_BAND_EDGES[b] >= itd_long_bin {
-                        *m += side_penalty + 2.5;
+                if is_side {
+                    let add = side_penalty + 2.5;
+                    for b in 0..NUM_BANDS {
+                        if LONG_BAND_EDGES[b] >= itd_long_bin {
+                            msk_long[b] += add;
+                        }
                     }
                 }
 
@@ -1178,14 +1576,9 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                         &mut zz_buf[..len],
                     )?;
                     let rms = dequantize_band_rms(rms_q[b]);
-                    let step = (rms * 10.0f32.powf((global_q_db + msk_db[b]) * 0.05)).max(1e-6);
-                    for i in 0..len {
-                        let qi = zigzag_decode(zz_buf[i]);
-                        if qi != 0 {
-                            let mag = (qi.abs() as f32 - 0.5 + DEAD_ZONE) * step;
-                            spec[bs + i] = if qi < 0 { -mag } else { mag };
-                        }
-                    }
+                    let step =
+                        (rms * ((global_q_db + msk_long[b]) * LOG2_10_DIV20).exp2()).max(1e-6);
+                    dequantize_band_zigzag(&zz_buf[..len], step, DEAD_ZONE, &mut spec[bs..be]);
                 }
 
                 if !is_side {
@@ -1205,14 +1598,12 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                         if bs >= itd_long_bin || rms_q[b] == 0 {
                             continue;
                         }
-                        let cur_sq: f32 = spec[bs..be].iter().map(|&v| v * v).sum();
+                        let cur_sq = sum_sq_f32(&spec[bs..be]);
                         if cur_sq > 1e-12 {
                             let tgt = dequantize_band_rms(rms_q[b]);
                             let tgt_sq = tgt * tgt * ((be - bs) as f32);
                             let g = (tgt_sq / cur_sq).sqrt().clamp(0.5, 2.0);
-                            for v in &mut spec[bs..be] {
-                                *v *= g;
-                            }
+                            scale_f32(&mut spec[bs..be], g);
                         }
                     }
                 }
@@ -1227,7 +1618,7 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                 for sb in 0..SHORT_BLOCKS_PER_FRAME {
                     let lo = sb * SHORT_SAMPLES;
                     let hi = lo + SHORT_SAMPLES;
-                    let sp = &sp_params[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
+                    let sp = &sp_stack[sb * NUM_SHORT_BANDS..(sb + 1) * NUM_SHORT_BANDS];
                     decode_spatial_stereo(
                         &mut mid[lo..hi],
                         &mut side[lo..hi],
@@ -1242,7 +1633,7 @@ pub(crate) fn decode_lossy_cluster_with_offset(
                     mid,
                     side,
                     &LONG_BAND_EDGES,
-                    &sp_params,
+                    &sp_stack[..NUM_BANDS],
                     sample_rate,
                     f_idx as u32,
                 );

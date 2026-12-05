@@ -9,7 +9,6 @@ use crate::format::{
 };
 use crate::lossless::decode_lossless_cluster;
 use crate::lossy::{decode_lossy_cluster_with_offset, LOSSY_CLUSTER_ZERO};
-use crate::pcm_i32_to_f32;
 
 /// Stateful, memory-bounded cluster-streaming decoder for `.qaa` files.
 ///
@@ -288,7 +287,19 @@ impl QaaStreamDecoder {
             s_cnt,
             &mut self.scratch_i32[..needed],
         )?;
-        self.cluster_pcm_f32 = pcm_i32_to_f32(&self.scratch_i32[..needed], self.header.precision);
+        let scale = match self.header.precision {
+            crate::format::SamplePrecision::Int8 => 1.0 / 128.0,
+            crate::format::SamplePrecision::Int16 => 1.0 / 32768.0,
+            crate::format::SamplePrecision::Int24 | crate::format::SamplePrecision::Float32 => {
+                1.0 / 8_388_608.0
+            }
+        };
+        self.cluster_pcm_f32.resize(needed, 0.0);
+        crate::simd::pcm_i32_to_f32_into(
+            &self.scratch_i32[..needed],
+            scale,
+            &mut self.cluster_pcm_f32[..needed],
+        );
         self.cluster_sample_start = entry.sample_offset;
         self.cluster_sample_len = s_cnt;
         self.decoded_cluster_idx = Some(c_idx);
@@ -374,11 +385,19 @@ impl QaaStreamDecoder {
         };
 
         self.cluster_pcm_f32.resize(raw_emit_samples * ch, 0.0);
-        for i in 0..raw_emit_samples {
-            let dst_base = i * ch;
-            for c in 0..ch {
-                self.cluster_pcm_f32[dst_base + c] =
-                    self.lossy_ola[c][ola_read_off + i].clamp(-1.0, 1.0);
+        if ch == 2 {
+            crate::simd::interleave_stereo_clamp_f32(
+                &self.lossy_ola[0][ola_read_off..ola_read_off + raw_emit_samples],
+                &self.lossy_ola[1][ola_read_off..ola_read_off + raw_emit_samples],
+                &mut self.cluster_pcm_f32[..raw_emit_samples * 2],
+            );
+        } else {
+            for i in 0..raw_emit_samples {
+                let dst_base = i * ch;
+                for c in 0..ch {
+                    self.cluster_pcm_f32[dst_base + c] =
+                        self.lossy_ola[c][ola_read_off + i].clamp(-1.0, 1.0);
+                }
             }
         }
 
