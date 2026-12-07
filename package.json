@@ -1,6 +1,6 @@
 {
   "name": "@quajs/quaaudio",
-  "version": "0.1.0",
+  "version": "0.1.1-rc.0",
   "type": "module",
   "description": "Cleanroom spectral lossless & perceptual spatial VBR audio codec with solid bank bundling for QuaEngine",
   "license": "Apache-2.0",
