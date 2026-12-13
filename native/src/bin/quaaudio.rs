@@ -6,18 +6,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use quaaudio::{
-    build_solid_bank, decode_bank_track, decode_qaa, encode_lossless_qaa, encode_lossy_vbr_qaa,
-    is_qaa, is_qaab, list_solid_bank, parse_wav, write_wav_exact, BankTrackInput, CodecMode,
-    QaaHeader, QuaAudioError, SamplePrecision, WavData, DEFAULT_SOLID_CHUNK_BUDGET,
+    build_solid_bank_with_level, decode_bank_track, decode_qaa, encode_lossless_qaa_with_level,
+    encode_lossy_vbr_qaa_with_level, is_qaa, is_qaab, list_solid_bank, parse_wav, write_wav_exact,
+    BankTrackInput, CodecMode, CompressionLevel, QaaHeader, QuaAudioError, SamplePrecision,
+    WavData, DEFAULT_SOLID_CHUNK_BUDGET,
 };
 
 fn print_usage() {
     eprintln!(
         "QuaAudio Cleanroom Codec & Solid Bank Tool v0.1.0\n\
          Usage:\n  \
-           quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N>] [--no-solid]\n  \
+           quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N>] [--high-compression] [--no-solid]\n  \
            quaaudio decode <input.qaa> -o <output.wav>\n  \
-           quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N>]\n  \
+           quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N>] [--high-compression]\n  \
            quaaudio extract <input.qaab> <track_key> -o <output.wav>\n  \
            quaaudio info <input.qaa|input.qaab>"
     );
@@ -117,6 +118,7 @@ fn run() -> Result<(), String> {
             let mut output: Option<PathBuf> = None;
             let mut lossy = false;
             let mut ratio = 8.0f32;
+            let mut level = CompressionLevel::Standard;
             let mut solid = true;
 
             let mut i = 1;
@@ -127,6 +129,7 @@ fn run() -> Result<(), String> {
                         output = args.get(i).map(PathBuf::from);
                     }
                     "--lossless" => lossy = false,
+                    "--high-compression" => level = CompressionLevel::High,
                     "--lossy" | "--vbr" => lossy = true,
                     "--ratio" | "--target-ratio" => {
                         i += 1;
@@ -151,13 +154,14 @@ fn run() -> Result<(), String> {
                 * wav.precision.bytes_per_sample();
 
             let encoded = if lossy {
-                encode_lossy_vbr_qaa(
+                encode_lossy_vbr_qaa_with_level(
                     &wav.pcm_f32,
                     wav.channels,
                     wav.sample_rate,
                     wav.precision,
                     ratio,
                     solid,
+                    level,
                 )
             } else {
                 let prec = if wav.precision == SamplePrecision::Float32 {
@@ -165,7 +169,14 @@ fn run() -> Result<(), String> {
                 } else {
                     wav.precision
                 };
-                encode_lossless_qaa(&wav.pcm_i32, wav.channels, wav.sample_rate, prec, solid)
+                encode_lossless_qaa_with_level(
+                    &wav.pcm_i32,
+                    wav.channels,
+                    wav.sample_rate,
+                    prec,
+                    solid,
+                    level,
+                )
             }
             .map_err(|e| e.to_string())?;
 
@@ -238,6 +249,7 @@ fn run() -> Result<(), String> {
             let mut output: Option<PathBuf> = None;
             let mut lossy = false;
             let mut ratio = 8.0f32;
+            let mut level = CompressionLevel::Standard;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -246,6 +258,7 @@ fn run() -> Result<(), String> {
                         output = args.get(i).map(PathBuf::from);
                     }
                     "--lossless" => lossy = false,
+                    "--high-compression" => level = CompressionLevel::High,
                     "--lossy" | "--vbr" => lossy = true,
                     "--ratio" | "--target-ratio" => {
                         i += 1;
@@ -313,7 +326,8 @@ fn run() -> Result<(), String> {
             }
 
             let (bank_bytes, metas) =
-                build_solid_bank(&inputs, DEFAULT_SOLID_CHUNK_BUDGET).map_err(|e| e.to_string())?;
+                build_solid_bank_with_level(&inputs, DEFAULT_SOLID_CHUNK_BUDGET, level)
+                    .map_err(|e| e.to_string())?;
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;

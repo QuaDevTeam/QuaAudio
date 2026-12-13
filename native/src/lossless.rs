@@ -23,6 +23,7 @@ use crate::dsp::psycho::{LONG_BAND_EDGES, NUM_BANDS};
 use crate::dsp::spatial::{lossless_ms_forward, lossless_ms_inverse};
 use crate::dsp::transform::{int_mdct_cluster_forward, int_mdct_cluster_inverse};
 use crate::entropy::lz_solid::{
+    cluster_payload, cluster_payload_len, compress_pooled_quotients,
     estimate_multistream_entropy_bytes, solid_compress, solid_compress_multistream,
     solid_compress_multistream_cost_fast, solid_decompress_multistream,
 };
@@ -41,6 +42,7 @@ use crate::simd::{
     dot_and_den_i32_simd, interleave_stereo_i32, lpc8_decode_block_simd, lpc8_dot_i32,
     lpc8_encode_block_simd, sad_i32_diff, sad_i32_sum, scaled_l1_norm_q6_simd,
 };
+use crate::CompressionLevel;
 
 const CLUSTER_FLAG_ALL_ZERO: u32 = 0x01;
 const CLUSTER_FLAG_MS_STEREO: u32 = 0x02;
@@ -85,6 +87,25 @@ pub fn encode_lossless_qaa(
     sample_rate: u32,
     precision: SamplePrecision,
     solid_clusters: bool,
+) -> Result<Vec<u8>, QuaAudioError> {
+    encode_lossless_qaa_with_level(
+        interleaved_pcm,
+        channels,
+        sample_rate,
+        precision,
+        solid_clusters,
+        CompressionLevel::Standard,
+    )
+}
+
+/// Select the encoder's compression policy without changing the decoder contract.
+pub fn encode_lossless_qaa_with_level(
+    interleaved_pcm: &[i32],
+    channels: u8,
+    sample_rate: u32,
+    precision: SamplePrecision,
+    solid_clusters: bool,
+    level: CompressionLevel,
 ) -> Result<Vec<u8>, QuaAudioError> {
     let ch = channels as usize;
     if ch == 0 || ch > 8 {
@@ -322,33 +343,41 @@ pub fn encode_lossless_qaa(
         comp_per_cluster[c_idx][sid as usize] = bytes;
     }
 
+    // Compare complete serialized clusters. Keep the default path free of
+    // additional prediction and avoid retaining two full tracks of payloads.
+    let pack = |i: usize| {
+        let pc = &prep_clusters[i];
+        if pc.flags & CLUSTER_FLAG_ALL_ZERO != 0 {
+            return Vec::new();
+        }
+        let [c0, c1, c2] = &comp_per_cluster[i];
+        let streams = [c0.as_slice(), c1.as_slice(), c2.as_slice()];
+        let rem = &cluster_parts[i].rem;
+        if level == CompressionLevel::High && pc.s_cnt >= 512 {
+            let alt = pooled_parts(pc.flags, &pc.chans);
+            let meta = solid_compress(&alt.meta, window);
+            let quot = compress_pooled_quotients(&alt.quot, window);
+            let micro = solid_compress(&alt.micro, window);
+            let trial = [meta.as_slice(), quot.as_slice(), micro.as_slice()];
+            if cluster_payload_len(trial, &alt.rem) < cluster_payload_len(streams, rem) {
+                return cluster_payload(trial, &alt.rem);
+            }
+        }
+        cluster_payload(streams, rem)
+    };
+    let payloads = if level == CompressionLevel::High {
+        par_collect(num_clusters, pack)
+    } else {
+        (0..num_clusters).map(pack).collect()
+    };
     let mut entries = Vec::with_capacity(num_clusters);
-    let mut payloads = Vec::with_capacity(num_clusters);
-    for c_idx in 0..num_clusters {
-        let pc = &prep_clusters[c_idx];
-        let parts = &cluster_parts[c_idx];
-        let payload = if (parts.flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
-            Vec::new()
-        } else {
-            let [c0, c1, c2] = &comp_per_cluster[c_idx];
-            let comp_len = 1 + c0.len() + c1.len() + c2.len();
-            let mut p = Vec::with_capacity(comp_len + parts.rem.len() + 12);
-            write_varint(&mut p, comp_len as u64);
-            write_varint(&mut p, 3);
-            p.extend_from_slice(c0);
-            p.extend_from_slice(c1);
-            p.extend_from_slice(c2);
-            write_varint(&mut p, parts.rem.len() as u64);
-            p.extend_from_slice(&parts.rem);
-            p
-        };
+    for (pc, payload) in prep_clusters.iter().zip(&payloads) {
         entries.push(ClusterEntry {
             sample_offset: (lead + pc.s_off) as u64,
             sample_count: pc.s_cnt as u32,
             compressed_size: payload.len() as u32,
-            flags: parts.flags,
+            flags: pc.flags,
         });
-        payloads.push(payload);
     }
 
     let mut out = Vec::new();
@@ -536,10 +565,46 @@ fn run_channel_candidate(pch: &PreparedChannel, mode: u8) -> CandStreams {
             encode_spectral_frames_payload(&pre_work, &mut cand);
         }
         _ => {
-            encode_wave_delta_channel(&work[..*n], &mut cand);
+            encode_wave_delta_channel(&work[..*n], &mut cand, false);
         }
     }
     cand
+}
+
+fn pooled_parts(flags: u32, channels: &[PreparedChannel]) -> LosslessClusterParts {
+    let mut parts = LosslessClusterParts {
+        flags,
+        ..Default::default()
+    };
+    for chan in channels {
+        match chan {
+            PreparedChannel::Zero => parts.meta.push(CH_MODE_ZERO),
+            PreparedChannel::Constant(value) => {
+                parts.meta.push(CH_MODE_CONSTANT);
+                write_varint(&mut parts.meta, zigzag_encode(*value) as u64);
+            }
+            PreparedChannel::Active {
+                work, n, lsb_shift, ..
+            } => {
+                let mut cand = CandStreams::default();
+                encode_wave_delta_channel(&work[..*n], &mut cand, true);
+                parts.meta.push(CH_MODE_WAVE_DELTA);
+                write_varint(&mut parts.meta, cand.rem.len() as u64);
+                parts.meta.push(*lsb_shift);
+                parts.meta.extend_from_slice(&cand.meta);
+                parts.quot.extend_from_slice(&cand.quot);
+                parts.micro.extend_from_slice(&cand.micro);
+                parts.rem.extend_from_slice(&cand.rem);
+            }
+        }
+    }
+    parts
+}
+
+pub(crate) fn pooled_cluster(pcm: &[i32], ch: usize, n: usize) -> LosslessClusterParts {
+    let (flags, channels) = prepare_cluster_channels(pcm, ch, n);
+    let preps: Vec<_> = channels.iter().map(|c| prepare_channel_work(c)).collect();
+    pooled_parts(flags, &preps)
 }
 
 /// Encode a single cluster into separated `(meta, quot, micro, rem)` sub-streams so `.qaab`
@@ -1035,7 +1100,7 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
                 }
 
                 // Deterministic pure-integer backward-adaptive AR(2) (zero extra header bits!)
-                if active_run_len >= 3 {
+                if active_run_len >= 3 && best_norm > 6 {
                     predict_band_backward_ar2(
                         s,
                         e,
@@ -1054,7 +1119,7 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
                 }
 
                 // Scaled Lag-2 (0xF4)
-                if active_run_len >= 2 {
+                if active_run_len >= 2 && best_norm > 14 {
                     let p2_band = &prev2[s..e];
                     let (dot, den) = dot_and_den_i32_simd(f_band, p2_band);
                     if den > 64 {
@@ -1070,7 +1135,7 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
                 }
 
                 // Forward Band AR(2) (0xF5)
-                if active_run_len >= 2 && len >= 4 {
+                if active_run_len >= 2 && len >= 4 && best_norm > 24 {
                     let p1_band = &prev1[s..e];
                     let p2_band = &prev2[s..e];
                     let (suu, svv, suv, syu, syv) = band_ar2_stats_f64_simd(f_band, p1_band, p2_band);
@@ -1092,7 +1157,7 @@ fn encode_spectral_frames_payload(padded_work: &[i32], out: &mut CandStreams) {
                 }
 
                 // Pitch-Warped Lag-2 (0xF6): track vibrato/intonation sweeps prev2[k + dk]
-                if b < 22 && active_run_len >= 2 {
+                if b < 22 && active_run_len >= 2 && best_norm > 24 {
                     let interior = s >= 3 && e + 3 <= FRAME_SAMPLES;
                     for dk in [-3isize, -2, -1, 1, 2, 3] {
                         if interior {
@@ -1313,11 +1378,36 @@ fn fit_lpc8_q10(seg: &[i32]) -> Option<[i16; 8]> {
         &win_stack[..n]
     };
 
-    let mut r = autocorr_lpc8_f64(win);
+    solve_lpc8(autocorr_lpc8_f64(win), false)
+}
+
+// Reuse a predictor over adjacent blocks. Exclude a partial final block to
+// avoid an artificial jump at the end of a truncated analysis window.
+fn pooled_lpc8(samples: &[i32]) -> Option<[i16; 8]> {
+    let mut sums = [0.0; 9];
+    let mut win = [0.0; 512];
+    let hann = hann_window_512();
+    for block in samples.chunks_exact(512) {
+        for i in 0..512 {
+            win[i] = block[i] as f64 * hann[i];
+        }
+        for (sum, r) in sums.iter_mut().zip(autocorr_lpc8_f64(&win)) {
+            *sum += r;
+        }
+    }
+    solve_lpc8(sums, true)
+}
+
+fn solve_lpc8(mut r: [f64; 9], pooled: bool) -> Option<[i16; 8]> {
     if r[0] <= 1.0 {
         return None;
     }
-    r[0] = r[0] * 1.0002 + 1e-6;
+    // Pooling provides more observations. Reduce diagonal loading and
+    // allow near-periodic blocks to retain stronger correlations.
+    let loading = if pooled { 1.00000001 } else { 1.0002 };
+    r[0] = r[0] * loading + 1e-6;
+    let limit = if pooled { 0.99999999 } else { 0.995 };
+    let mut predictors = [[0.0; 9]; 9];
 
     let mut a = [0.0f64; 9];
     let mut e = r[0];
@@ -1326,13 +1416,16 @@ fn fit_lpc8_q10(seg: &[i32]) -> Option<[i16; 8]> {
         for j in 1..m {
             acc -= a[j] * r[m - j];
         }
-        let k = (acc / e).clamp(-0.995, 0.995);
+        let k = (acc / e).clamp(-limit, limit);
         let mut next = a;
         next[m] = k;
         for j in 1..m {
             next[j] = a[j] - k * a[m - j];
         }
         a = next;
+        if pooled {
+            predictors[m] = a;
+        }
         e *= (1.0 - k * k).max(1e-6);
         if e <= 1e-9 {
             break;
@@ -1340,13 +1433,28 @@ fn fit_lpc8_q10(seg: &[i32]) -> Option<[i16; 8]> {
     }
 
     let mut q = [0i16; 8];
+    if pooled {
+        // The shorter LPC predictors also predict older lags from more
+        // recent ones. Carry each rounding error into the remaining taps.
+        for v in &mut a[1..] {
+            *v *= 1024.0;
+        }
+        for m in (1..=8).rev() {
+            q[m - 1] = a[m].round().clamp(-32767.0, 32767.0) as i16;
+            let error = a[m] - q[m - 1] as f64;
+            for j in 1..m {
+                a[j] += error * predictors[m - 1][m - j];
+            }
+        }
+        return Some(q);
+    }
     for m in 0..8 {
         q[m] = (a[m + 1] * 1024.0).round().clamp(-2048.0, 2048.0) as i16;
     }
     Some(q)
 }
 
-fn encode_wave_delta_channel(samples: &[i32], out: &mut CandStreams) {
+fn encode_wave_delta_channel(samples: &[i32], out: &mut CandStreams, pooled: bool) {
     let block_len = 512usize;
     let num_blocks = (samples.len() + block_len - 1) / block_len;
     write_varint(&mut out.meta, num_blocks as u64);
@@ -1355,12 +1463,17 @@ fn encode_wave_delta_channel(samples: &[i32], out: &mut CandStreams) {
     let mut hist = [0i32; 8];
     let mut zz = [0u32; 512];
     let mut lpc_zz = [0u32; 512];
+    const POOL_BLOCKS: usize = 32;
+    let mut shared = None;
 
     for b in 0..num_blocks {
         let s = b * block_len;
         let e = (s + block_len).min(samples.len());
         let seg = &samples[s..e];
         let len = seg.len();
+        if pooled && b % POOL_BLOCKS == 0 {
+            shared = pooled_lpc8(&samples[s..(s + POOL_BLOCKS * block_len).min(samples.len())]);
+        }
         if seg.iter().all(|&x| x == 0) && hist.iter().all(|&x| x == 0) {
             out.meta.push(0xFF);
             continue;
@@ -1393,7 +1506,8 @@ fn encode_wave_delta_channel(samples: &[i32], out: &mut CandStreams) {
 
         // Single-pass Adaptive Order-8 Integer Levinson-Durbin LPC (writes residuals into lpc_zz once!)
         let mut best_lpc: Option<[i16; 8]> = None;
-        if let Some(q10) = fit_lpc8_q10(seg) {
+        let predictor = if pooled { shared } else { fit_lpc8_q10(seg) };
+        if let Some(q10) = predictor {
             let q_rev = [
                 q10[7] as i32,
                 q10[6] as i32,
@@ -1446,6 +1560,12 @@ fn encode_wave_delta_channel(samples: &[i32], out: &mut CandStreams) {
             out.meta.push(0xFE);
             for &c in &q10 {
                 write_varint(&mut out.meta, zigzag_encode(c as i32) as u64);
+            }
+            // Keep small residuals together so repeated sequences survive LZ.
+            if pooled && lpc_zz[..len].iter().all(|&v| v < 255) {
+                out.meta.push(0);
+                out.quot.extend(lpc_zz[..len].iter().map(|&v| v as u8));
+                continue;
             }
             crate::entropy::rans::emit_residual_band_subhdr(
                 &lpc_zz[..len],

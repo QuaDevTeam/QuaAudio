@@ -180,6 +180,8 @@ function measureHighFreqAndSpatialMetrics(orig, test, sampleRate = 48000) {
 }
 
 async function main() {
+  const compressionLevel = process.argv.includes('--high-compression') ? 'high' : 'standard'
+  console.log('QuaAudio compression level', compressionLevel)
   const dir = mkdtempSync(join(tmpdir(), 'quaaudio-bench-'))
   try {
     const sr = 48_000
@@ -207,7 +209,7 @@ async function main() {
     writeFileSync(voiceWavPath, voiceWav)
     execFileSync('ffmpeg', ['-y', '-v', 'error', '-i', voiceWavPath, '-c:a', 'flac', '-compression_level', '8', voiceFlacPath])
     const voiceFlacSize = readFileSync(voiceFlacPath).byteLength
-    const voiceQaa = await encodePcmToQuaAudio(voicePcm, { sampleRate: sr, channels: 2, mode: 'lossless' })
+    const voiceQaa = await encodePcmToQuaAudio(voicePcm, { sampleRate: sr, channels: 2, mode: 'lossless', compressionLevel })
     const voiceDec = await decodeQuaAudio(voiceQaa)
     let maxDiff = 0
     for (let i = 0; i < voicePcm.length; i++) {
@@ -235,13 +237,13 @@ async function main() {
         clip[i * 2] = val
         clip[i * 2 + 1] = val
       }
-      const single = await encodePcmToQuaAudio(clip, { sampleRate: sr, channels: 2, mode: 'lossless' })
+      const single = await encodePcmToQuaAudio(clip, { sampleRate: sr, channels: 2, mode: 'lossless', compressionLevel })
       separateSum += single.byteLength
       const wavBytes = writeFloatOrInt16Wav(Float32Array.from(clip, x => x / 32768), sr, 2, true)
       rawWavSum += wavBytes.byteLength
       bankInputs.push({ key: `voice/scene_${idx}_char_${idx % 4}.wav`, wavBytes, mode: 'lossless' })
     }
-    const solidBank = await buildSolidBankFromWavs(bankInputs)
+    const solidBank = await buildSolidBankFromWavs(bankInputs, undefined, compressionLevel)
     const sampleTrack = await decodeSolidBankTrack(solidBank, 'voice/scene_0_char_0.wav')
     console.log(
       `12-Clip Solid Bank: Raw WAV ${rawWavSum} B -> Separate QAA ${separateSum} B (${(rawWavSum / separateSum).toFixed(2)}x) -> Solid QAAB ${solidBank.byteLength} B (${(rawWavSum / solidBank.byteLength).toFixed(2)}x, -${(((separateSum - solidBank.byteLength) / separateSum) * 100).toFixed(1)}% extra solid savings, decoded frames=${sampleTrack.totalSamples})`,
@@ -294,6 +296,7 @@ async function main() {
         sampleRate: sr,
         channels: 2,
         mode: 'lossy',
+        compressionLevel,
         targetRatio,
         precision: 'int16',
       })

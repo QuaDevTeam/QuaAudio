@@ -17,17 +17,29 @@ pub mod wasm_ffi;
 pub mod wav;
 
 pub use bank::{
-    build_solid_bank, create_qaar_stub, decode_bank_track, list_solid_bank, BankTrackInput,
-    BankTrackMeta, DecodedAudio, SolidBankArchive, DEFAULT_SOLID_CHUNK_BUDGET,
+    build_solid_bank, build_solid_bank_with_level, create_qaar_stub, decode_bank_track,
+    list_solid_bank, BankTrackInput, BankTrackMeta, DecodedAudio, SolidBankArchive,
+    DEFAULT_SOLID_CHUNK_BUDGET,
 };
 pub use format::{
     is_qaa, is_qaab, is_qaar, CodecMode, QaaHeader, QaarPointer, QuaAudioError, SamplePrecision,
     QAAB_MAGIC, QAAR_MAGIC, QAA_MAGIC,
 };
-pub use lossless::{decode_lossless_qaa, encode_lossless_qaa};
-pub use lossy::{decode_lossy_vbr_qaa, encode_lossy_vbr_qaa};
+pub use lossless::{decode_lossless_qaa, encode_lossless_qaa, encode_lossless_qaa_with_level};
+pub use lossy::{decode_lossy_vbr_qaa, encode_lossy_vbr_qaa, encode_lossy_vbr_qaa_with_level};
 pub use stream::QaaStreamDecoder;
 pub use wav::{parse_wav, write_wav_exact, write_wav_pcm16, WavData};
+
+/// Encoder policy only. Both levels use the same bitstream and decoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompressionLevel {
+    /// Preserve VBR target accuracy and avoid the extra lossless predictor search.
+    #[default]
+    Standard,
+    /// Spend more build time on smaller files. VBR may exceed its target ratio
+    /// without changing the quantized audio.
+    High,
+}
 
 /// Convert integer PCM (`Int8`, `Int16`, `Int24`) into normalized `[-1.0, 1.0]` `f32` samples.
 pub fn pcm_i32_to_f32(pcm: &[i32], precision: SamplePrecision) -> Vec<f32> {

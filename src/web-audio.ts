@@ -1,12 +1,14 @@
-import type { DecodedQuaAudio } from './index.js'
-import { isQuaAudioPayload } from './header.js'
+import type { DecodedQuaAudio } from './decoder.js'
 import {
   decodeQuaAudio,
   decodeSolidBankTrack,
+} from './decoder.js'
+import {
   isQuaAudio,
+  isQuaAudioPayload,
   isQuaAudioPointer,
   parseQuaAudioPointer,
-} from './index.js'
+} from './header.js'
 
 export { isQuaAudioPayload }
 

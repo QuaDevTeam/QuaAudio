@@ -14,18 +14,21 @@ use std::sync::{Arc, Mutex};
 
 use crate::dsp::psycho::{quantize_band_rms, LONG_BAND_EDGES, NUM_BANDS, NUM_SHORT_BANDS};
 use crate::dsp::transform::{float_mdct_frame, WindowShape};
-use crate::entropy::lz_solid::{solid_compress, solid_decompress};
+use crate::entropy::lz_solid::{smaller_literal_block, solid_compress, solid_decompress};
 use crate::format::{
     crc32, crc32_i32_samples, read_varint, write_varint, CodecMode, QaarPointer, QuaAudioError,
     SamplePrecision, DEFAULT_CLUSTER_FRAMES, FORMAT_VERSION, FRAME_SAMPLES, QAAB_MAGIC,
     SHORT_BLOCKS_PER_FRAME,
 };
-use crate::lossless::{decode_lossless_cluster_from_parts, encode_lossless_cluster_parts};
+use crate::lossless::{
+    decode_lossless_cluster_from_parts, encode_lossless_cluster_parts, pooled_cluster,
+};
 use crate::lossy::{
     analyze_lossy_track, decode_lossy_cluster_from_parts, pack_prepared_lossy_cluster,
     prepare_lossy_cluster, solve_vbr_global_q_db_prepared, AnalyzedLossyTrack,
 };
 use crate::parallel::{par_collect, par_join3};
+use crate::CompressionLevel;
 
 /// Default uncompressed structured-byte threshold per solid chunk (512 KiB structured streams
 /// ≈ 6-10 MiB raw PCM: fast cold-chunk decompression while capturing cross-track dictionary sharing).
@@ -340,6 +343,15 @@ pub fn build_solid_bank(
     tracks: &[BankTrackInput],
     solid_chunk_budget: usize,
 ) -> Result<(Vec<u8>, Vec<BankTrackMeta>), QuaAudioError> {
+    build_solid_bank_with_level(tracks, solid_chunk_budget, CompressionLevel::Standard)
+}
+
+/// Select the encoder's compression policy without changing the decoder contract.
+pub fn build_solid_bank_with_level(
+    tracks: &[BankTrackInput],
+    solid_chunk_budget: usize,
+    level: CompressionLevel,
+) -> Result<(Vec<u8>, Vec<BankTrackMeta>), QuaAudioError> {
     let budget = solid_chunk_budget.max(64 * 1024);
 
     // Pass 1: Analyze any lossy tracks in parallel & collect spectral envelopes for shared LBG codebook
@@ -383,160 +395,236 @@ pub fn build_solid_bank(
     let codebook = train_lbg_envelope_codebook(&env_samples);
     let cb_slice = codebook.as_ref().map(|c| &c[..]);
 
-    // Pass 2: Encode all tracks in parallel into 3 separated syntax streams + remainder bits
-    let prepared_res: Vec<Result<PreparedTrack, QuaAudioError>> =
-        par_collect(order.len(), |ord_pos| {
-            let idx = order[ord_pos];
-            let t = &tracks[idx];
-            match t.mode {
-                CodecMode::Lossless => {
-                    let ch = t.channels as usize;
-                    if ch == 0 || t.pcm_i32.len() % ch != 0 {
-                        return Err(QuaAudioError::InvalidFormat(format!(
-                            "invalid lossless PCM buffer for track {}",
-                            t.key
-                        )));
-                    }
-                    let total_samples = t.pcm_i32.len() / ch;
-                    let audio_crc32 = crc32_i32_samples(&t.pcm_i32);
-
-                    let mut lead = 0usize;
-                    while lead < total_samples {
-                        if t.pcm_i32[lead * ch..(lead + 1) * ch]
-                            .iter()
-                            .any(|&x| x != 0)
-                        {
-                            break;
-                        }
-                        lead += 1;
-                    }
-                    let mut trail = 0usize;
-                    if lead < total_samples {
-                        while trail < total_samples - lead {
-                            let p = total_samples - 1 - trail;
-                            if t.pcm_i32[p * ch..(p + 1) * ch].iter().any(|&x| x != 0) {
-                                break;
-                            }
-                            trail += 1;
-                        }
-                    }
-                    let active_len = total_samples - lead - trail;
-                    let cluster_samples = DEFAULT_CLUSTER_FRAMES * FRAME_SAMPLES;
-                    let num_clusters = if active_len == 0 {
-                        0
-                    } else {
-                        (active_len + cluster_samples - 1) / cluster_samples
-                    };
-
-                    let mut c_flags = Vec::with_capacity(num_clusters);
-                    let mut c_counts = Vec::with_capacity(num_clusters);
-                    let mut c_s0 = Vec::with_capacity(num_clusters);
-                    let mut c_s1 = Vec::with_capacity(num_clusters);
-                    let mut c_s2 = Vec::with_capacity(num_clusters);
-                    let mut c_rem = Vec::with_capacity(num_clusters);
-
-                    let active_pcm = &t.pcm_i32[lead * ch..(lead + active_len) * ch];
-                    for c_idx in 0..num_clusters {
-                        let s_off = c_idx * cluster_samples;
-                        let s_cnt = (active_len - s_off).min(cluster_samples);
-                        let parts = encode_lossless_cluster_parts(
-                            &active_pcm[s_off * ch..(s_off + s_cnt) * ch],
-                            ch,
-                            s_cnt,
-                        );
-                        c_flags.push(parts.flags);
-                        c_counts.push(s_cnt as u32);
-                        c_s0.push(parts.meta);
-                        c_s1.push(parts.quot);
-                        c_s2.push(parts.micro);
-                        c_rem.push(parts.rem);
-                    }
-
-                    Ok(PreparedTrack {
-                        meta: BankTrackMeta {
-                            key: t.key.clone(),
-                            mode: CodecMode::Lossless,
-                            precision: t.precision,
-                            channels: t.channels,
-                            sample_rate: t.sample_rate,
-                            total_samples: total_samples as u64,
-                            leading_silent_samples: lead as u64,
-                            trailing_silent_samples: trail as u64,
-                            solid_chunk_id: 0,
-                            audio_crc32,
-                        },
-                        clusters_flags: c_flags,
-                        clusters_sample_counts: c_counts,
-                        clusters_s0: c_s0,
-                        clusters_s1: c_s1,
-                        clusters_s2: c_s2,
-                        clusters_rem: c_rem,
-                    })
-                }
-                CodecMode::LossyVbr { target_ratio_x100 } => {
-                    let ratio = (target_ratio_x100.max(120) as f32) / 100.0;
-                    let an = analyzed_lossy[idx].as_ref().unwrap();
-                    let num_clusters = if an.num_frames == 0 {
-                        0
-                    } else {
-                        (an.num_frames + DEFAULT_CLUSTER_FRAMES - 1) / DEFAULT_CLUSTER_FRAMES
-                    };
-                    let preps: Vec<_> = (0..num_clusters)
-                        .map(|c_idx| {
-                            let fs = c_idx * DEFAULT_CLUSTER_FRAMES;
-                            let fe = (fs + DEFAULT_CLUSTER_FRAMES).min(an.num_frames);
-                            prepare_lossy_cluster(an, fs, fe, cb_slice)
-                        })
-                        .collect();
-                    let q_db = solve_vbr_global_q_db_prepared(an, &preps, ratio, true);
-
-                    let mut c_flags = Vec::with_capacity(num_clusters);
-                    let mut c_counts = Vec::with_capacity(num_clusters);
-                    let mut c_s0 = Vec::with_capacity(num_clusters);
-                    let mut c_s1 = Vec::with_capacity(num_clusters);
-                    let mut c_s2 = Vec::with_capacity(num_clusters);
-                    let mut c_rem = Vec::with_capacity(num_clusters);
-
-                    for c_idx in 0..num_clusters {
-                        let fs = c_idx * DEFAULT_CLUSTER_FRAMES;
-                        let fe = (fs + DEFAULT_CLUSTER_FRAMES).min(an.num_frames);
-                        let parts = pack_prepared_lossy_cluster(an, &preps[c_idx], q_db);
-                        c_flags.push(parts.flags);
-                        c_counts.push(((fe - fs) * FRAME_SAMPLES) as u32);
-                        c_s0.push(parts.ctrl);
-                        c_s1.push(parts.quot);
-                        c_s2.push(parts.micro);
-                        c_rem.push(parts.rem);
-                    }
-
-                    Ok(PreparedTrack {
-                        meta: BankTrackMeta {
-                            key: t.key.clone(),
-                            mode: t.mode,
-                            precision: t.precision,
-                            channels: t.channels,
-                            sample_rate: t.sample_rate,
-                            total_samples: an.total_samples,
-                            leading_silent_samples: an.lead_silent as u64,
-                            trailing_silent_samples: an.trail_silent as u64,
-                            solid_chunk_id: 0,
-                            audio_crc32: 0,
-                        },
-                        clusters_flags: c_flags,
-                        clusters_sample_counts: c_counts,
-                        clusters_s0: c_s0,
-                        clusters_s1: c_s1,
-                        clusters_s2: c_s2,
-                        clusters_rem: c_rem,
-                    })
-                }
-            }
-        });
-    let mut prepared: Vec<PreparedTrack> = Vec::with_capacity(tracks.len());
-    for item in prepared_res {
-        prepared.push(item?);
+    // Exact equality, including all PCM values, is required. Lossy tracks
+    // have independent analysis and are never aliased by their integer PCM.
+    let mut unique = Vec::with_capacity(order.len());
+    let mut slots = Vec::with_capacity(order.len());
+    let mut seen = HashMap::new();
+    for &idx in &order {
+        let t = &tracks[idx];
+        let slot = if t.mode == CodecMode::Lossless {
+            let key = (
+                t.channels,
+                t.sample_rate,
+                t.precision as u8,
+                t.pcm_i32.as_slice(),
+            );
+            *seen.entry(key).or_insert(unique.len())
+        } else {
+            unique.len()
+        };
+        if slot == unique.len() {
+            unique.push(idx);
+        }
+        slots.push(slot);
     }
 
+    // Prepare each distinct track once. Share analysis and ordering across
+    // layout trials, and only replace lossless streams for the offline trial.
+    let prepare = |idx: usize, pooled: bool| -> Result<PreparedTrack, QuaAudioError> {
+        let t = &tracks[idx];
+        match t.mode {
+            CodecMode::Lossless => {
+                let ch = t.channels as usize;
+                if ch == 0 || t.pcm_i32.len() % ch != 0 {
+                    return Err(QuaAudioError::InvalidFormat(format!(
+                        "invalid lossless PCM buffer for track {}",
+                        t.key
+                    )));
+                }
+                let total_samples = t.pcm_i32.len() / ch;
+                let audio_crc32 = crc32_i32_samples(&t.pcm_i32);
+
+                let mut lead = 0usize;
+                while lead < total_samples {
+                    if t.pcm_i32[lead * ch..(lead + 1) * ch]
+                        .iter()
+                        .any(|&x| x != 0)
+                    {
+                        break;
+                    }
+                    lead += 1;
+                }
+                let mut trail = 0usize;
+                if lead < total_samples {
+                    while trail < total_samples - lead {
+                        let p = total_samples - 1 - trail;
+                        if t.pcm_i32[p * ch..(p + 1) * ch].iter().any(|&x| x != 0) {
+                            break;
+                        }
+                        trail += 1;
+                    }
+                }
+                let active_len = total_samples - lead - trail;
+                let cluster_samples = DEFAULT_CLUSTER_FRAMES * FRAME_SAMPLES;
+                let num_clusters = if active_len == 0 {
+                    0
+                } else {
+                    (active_len + cluster_samples - 1) / cluster_samples
+                };
+
+                let mut c_flags = Vec::with_capacity(num_clusters);
+                let mut c_counts = Vec::with_capacity(num_clusters);
+                let mut c_s0 = Vec::with_capacity(num_clusters);
+                let mut c_s1 = Vec::with_capacity(num_clusters);
+                let mut c_s2 = Vec::with_capacity(num_clusters);
+                let mut c_rem = Vec::with_capacity(num_clusters);
+
+                let active_pcm = &t.pcm_i32[lead * ch..(lead + active_len) * ch];
+                for c_idx in 0..num_clusters {
+                    let s_off = c_idx * cluster_samples;
+                    let s_cnt = (active_len - s_off).min(cluster_samples);
+                    let encode = if pooled {
+                        pooled_cluster
+                    } else {
+                        encode_lossless_cluster_parts
+                    };
+                    let parts = encode(&active_pcm[s_off * ch..(s_off + s_cnt) * ch], ch, s_cnt);
+                    c_flags.push(parts.flags);
+                    c_counts.push(s_cnt as u32);
+                    c_s0.push(parts.meta);
+                    c_s1.push(parts.quot);
+                    c_s2.push(parts.micro);
+                    c_rem.push(parts.rem);
+                }
+
+                Ok(PreparedTrack {
+                    meta: BankTrackMeta {
+                        key: t.key.clone(),
+                        mode: CodecMode::Lossless,
+                        precision: t.precision,
+                        channels: t.channels,
+                        sample_rate: t.sample_rate,
+                        total_samples: total_samples as u64,
+                        leading_silent_samples: lead as u64,
+                        trailing_silent_samples: trail as u64,
+                        solid_chunk_id: 0,
+                        audio_crc32,
+                    },
+                    clusters_flags: c_flags,
+                    clusters_sample_counts: c_counts,
+                    clusters_s0: c_s0,
+                    clusters_s1: c_s1,
+                    clusters_s2: c_s2,
+                    clusters_rem: c_rem,
+                })
+            }
+            CodecMode::LossyVbr { target_ratio_x100 } => {
+                let ratio = (target_ratio_x100.max(120) as f32) / 100.0;
+                let an = analyzed_lossy[idx].as_ref().unwrap();
+                let num_clusters = if an.num_frames == 0 {
+                    0
+                } else {
+                    (an.num_frames + DEFAULT_CLUSTER_FRAMES - 1) / DEFAULT_CLUSTER_FRAMES
+                };
+                let preps: Vec<_> = (0..num_clusters)
+                    .map(|c_idx| {
+                        let fs = c_idx * DEFAULT_CLUSTER_FRAMES;
+                        let fe = (fs + DEFAULT_CLUSTER_FRAMES).min(an.num_frames);
+                        prepare_lossy_cluster(an, fs, fe, cb_slice)
+                    })
+                    .collect();
+                let q_db = solve_vbr_global_q_db_prepared(an, &preps, ratio, true);
+
+                let mut c_flags = Vec::with_capacity(num_clusters);
+                let mut c_counts = Vec::with_capacity(num_clusters);
+                let mut c_s0 = Vec::with_capacity(num_clusters);
+                let mut c_s1 = Vec::with_capacity(num_clusters);
+                let mut c_s2 = Vec::with_capacity(num_clusters);
+                let mut c_rem = Vec::with_capacity(num_clusters);
+
+                for c_idx in 0..num_clusters {
+                    let fs = c_idx * DEFAULT_CLUSTER_FRAMES;
+                    let fe = (fs + DEFAULT_CLUSTER_FRAMES).min(an.num_frames);
+                    let parts = pack_prepared_lossy_cluster(an, &preps[c_idx], q_db);
+                    c_flags.push(parts.flags);
+                    c_counts.push(((fe - fs) * FRAME_SAMPLES) as u32);
+                    c_s0.push(parts.ctrl);
+                    c_s1.push(parts.quot);
+                    c_s2.push(parts.micro);
+                    c_rem.push(parts.rem);
+                }
+
+                Ok(PreparedTrack {
+                    meta: BankTrackMeta {
+                        key: t.key.clone(),
+                        mode: t.mode,
+                        precision: t.precision,
+                        channels: t.channels,
+                        sample_rate: t.sample_rate,
+                        total_samples: an.total_samples,
+                        leading_silent_samples: an.lead_silent as u64,
+                        trailing_silent_samples: an.trail_silent as u64,
+                        solid_chunk_id: 0,
+                        audio_crc32: 0,
+                    },
+                    clusters_flags: c_flags,
+                    clusters_sample_counts: c_counts,
+                    clusters_s0: c_s0,
+                    clusters_s1: c_s1,
+                    clusters_s2: c_s2,
+                    clusters_rem: c_rem,
+                })
+            }
+        }
+    };
+    let mut prepared = par_collect(unique.len(), |i| prepare(unique[i], false))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let layout = BankLayout {
+        tracks,
+        order: &order,
+        slots: &slots,
+        budget,
+        codebook: codebook.as_ref(),
+    };
+    // Directory offsets affect compression. Compare complete banks and
+    // return the metadata belonging to the winning layout.
+    let mut best = pack_bank(&layout, &prepared, Packing::Separate);
+    if unique.len() < tracks.len() {
+        let shared = pack_bank(&layout, &prepared, Packing::Shared);
+        if shared.0.len() < best.0.len() {
+            best = shared;
+        }
+    }
+    if level == CompressionLevel::High {
+        let lossless: Vec<_> = (0..unique.len())
+            .filter(|&slot| tracks[unique[slot]].mode == CodecMode::Lossless)
+            .collect();
+        let trials = par_collect(lossless.len(), |i| prepare(unique[lossless[i]], true));
+        for (slot, trial) in lossless.into_iter().zip(trials) {
+            prepared[slot] = trial?;
+        }
+        let high = pack_bank(&layout, &prepared, Packing::High);
+        if high.0.len() < best.0.len() {
+            best = high;
+        }
+    }
+    Ok(best)
+}
+
+struct BankLayout<'a> {
+    tracks: &'a [BankTrackInput],
+    order: &'a [usize],
+    slots: &'a [usize],
+    budget: usize,
+    codebook: Option<&'a [[u8; NUM_BANDS]; 256]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Packing {
+    Separate,
+    Shared,
+    High,
+}
+
+fn pack_bank(
+    layout: &BankLayout<'_>,
+    prepared: &[PreparedTrack],
+    packing: Packing,
+) -> (Vec<u8>, Vec<BankTrackMeta>) {
+    let budget = layout.budget;
+    let codebook = layout.codebook;
     // Pass 3: Partition tracks into Homogeneous 3-Stream Cross-Track Solid Chunks and compress ALL
     // `(chunk, stream)` buffers in parallel with 1 MiB LZ77+rANS dictionary windows!
     struct RawChunk {
@@ -551,21 +639,36 @@ pub fn build_solid_bank(
         comp_s2: Vec<u8>,
         raw_remainders: Vec<u8>,
     }
-    type ClusterSpan = (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
     struct TrackRecord {
         meta: BankTrackMeta,
         cluster_records: Vec<ClusterSpan>,
     }
 
     let mut raw_chunks: Vec<RawChunk> = Vec::new();
-    let mut track_records: Vec<TrackRecord> = Vec::with_capacity(prepared.len());
+    let mut track_records: Vec<TrackRecord> = Vec::with_capacity(layout.order.len());
+    let mut first_record = vec![None::<usize>; prepared.len()];
 
     let mut cur_s0 = Vec::new();
     let mut cur_s1 = Vec::new();
     let mut cur_s2 = Vec::new();
     let mut cur_rem = Vec::new();
 
-    for mut pt in prepared {
+    for (&idx, &slot) in layout.order.iter().zip(layout.slots) {
+        let pt = &prepared[slot];
+        let mut meta = pt.meta.clone();
+        meta.key.clone_from(&layout.tracks[idx].key);
+        if packing != Packing::Separate {
+            if let Some(first) = first_record[slot] {
+                let prior = &track_records[first];
+                meta.solid_chunk_id = prior.meta.solid_chunk_id;
+                track_records.push(TrackRecord {
+                    meta,
+                    cluster_records: prior.cluster_records.clone(),
+                });
+                continue;
+            }
+            first_record[slot] = Some(track_records.len());
+        }
         let track_struct_bytes: usize = pt
             .clusters_s0
             .iter()
@@ -583,7 +686,7 @@ pub fn build_solid_bank(
             });
         }
         let chunk_id = raw_chunks.len() as u32;
-        pt.meta.solid_chunk_id = chunk_id;
+        meta.solid_chunk_id = chunk_id;
 
         let mut c_recs = Vec::with_capacity(pt.clusters_flags.len());
         for i in 0..pt.clusters_flags.len() {
@@ -618,7 +721,7 @@ pub fn build_solid_bank(
         }
 
         track_records.push(TrackRecord {
-            meta: pt.meta,
+            meta,
             cluster_records: c_recs,
         });
     }
@@ -647,7 +750,12 @@ pub fn build_solid_bank(
             1 => &raw_chunks[cid].s1,
             _ => &raw_chunks[cid].s2,
         };
-        solid_compress(src, 1 << 20)
+        let bytes = solid_compress(src, 1 << 20);
+        if packing == Packing::High && sid == 2 {
+            smaller_literal_block(src, bytes.len()).unwrap_or(bytes)
+        } else {
+            bytes
+        }
     });
     let mut comp_iter = comp_streams.into_iter();
     let chunks: Vec<PackedChunk> = raw_chunks
@@ -667,7 +775,7 @@ pub fn build_solid_bank(
     out.push(if has_cb { 1 } else { 0 });
     out.extend_from_slice(&0u16.to_le_bytes());
 
-    if let Some(cb) = &codebook {
+    if let Some(cb) = codebook {
         let mut flat = Vec::with_capacity(256 * NUM_BANDS);
         for row in cb {
             flat.extend_from_slice(row);
@@ -734,7 +842,7 @@ pub fn build_solid_bank(
     out.extend_from_slice(&bank_crc.to_le_bytes());
 
     let metas = track_records.into_iter().map(|r| r.meta).collect();
-    Ok((out, metas))
+    (out, metas)
 }
 
 type ClusterSpan = (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);

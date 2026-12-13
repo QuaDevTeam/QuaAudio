@@ -2,10 +2,12 @@ import {
   decodeQuaAudio,
   decodeSolidBankTrack,
   encodeDecodedToWav,
+} from './decoder.js'
+import {
   isQuaAudio,
   isQuaAudioPointer,
   parseQuaAudioPointer,
-} from './index.js'
+} from './header.js'
 
 export interface QuaAudioAssetResolveOptions {
   /**

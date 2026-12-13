@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use crate::entropy::rans::{
     estimate_best_rans_bytes, estimate_best_rans_bytes_ex, estimate_order0_rans_bytes,
     rans_decode_order0, rans_decode_order1_bucketed, rans_decode_order1_mag8,
-    rans_encode_best_of_three, rans_encode_order0,
+    rans_encode_best_of_three, rans_encode_order0, varint_len,
 };
 use crate::format::{read_varint, write_varint, BitReader, BitWriter, QuaAudioError};
 use crate::parallel::par_join3;
@@ -56,6 +56,15 @@ thread_local! {
 /// Uses entropy pre-estimation to avoid running both pure Order-1 rANS and 4-stream LZ77 rANS
 /// whenever one clearly beats the other (zero compression-ratio regression in close ties).
 pub fn solid_compress(input: &[u8], max_window: usize) -> Vec<u8> {
+    solid_compress_depth(input, max_window, MAX_CHAIN, true)
+}
+
+/// A bounded extra search for the optional pooled LPC candidate.
+pub(crate) fn compress_pooled_quotients(input: &[u8], max_window: usize) -> Vec<u8> {
+    solid_compress_depth(input, max_window, 4, false)
+}
+
+fn solid_compress_depth(input: &[u8], max_window: usize, depth: usize, lazy: bool) -> Vec<u8> {
     if input.len() < 24 {
         let mut out = Vec::with_capacity(1 + 5 + input.len());
         out.push(0);
@@ -68,7 +77,7 @@ pub fn solid_compress(input: &[u8], max_window: usize) -> Vec<u8> {
     let win = max_window.clamp(4096, 1 << 20);
 
     // Run LZ77 tokenization into thread-local scratch; estimate 4-stream rANS cost BEFORE encoding!
-    let lz_res = compress_lz77_rans_pruned(input, win, MAX_CHAIN, true, rans_est);
+    let lz_res = compress_lz77_rans_pruned(input, win, depth, lazy, rans_est);
 
     match lz_res {
         LzPrunedResult::LzClearlyWins(lz_bytes) => {
@@ -121,6 +130,46 @@ pub fn solid_compress(input: &[u8], max_window: usize) -> Vec<u8> {
             }
         }
     }
+}
+
+/// Try the existing mode-2 syntax with no matches. A single order-0
+/// literal table often costs less than four or eight tables for packed tuples.
+/// Call only after rate control, so it cannot change the quantizer.
+pub(crate) fn smaller_literal_block(input: &[u8], original_size: usize) -> Option<Vec<u8>> {
+    if input.len() < 32 {
+        return None;
+    }
+    let literals = rans_encode_order0(input);
+    let size = 6 + varint_len(input.len() as u64) + literals.len();
+    if size >= original_size {
+        return None;
+    }
+    let mut out = Vec::with_capacity(size);
+    out.push(2);
+    write_varint(&mut out, input.len() as u64);
+    out.extend_from_slice(&[0, 0]); // empty tokens, order-0 literals
+    out.extend_from_slice(&literals);
+    out.extend_from_slice(&[0, 0, 0]); // empty offsets, lengths and extra bits
+    Some(out)
+}
+
+/// Exact serialized size, including the stream count and both length prefixes.
+pub(crate) fn cluster_payload_len(streams: [&[u8]; 3], rem: &[u8]) -> usize {
+    let len = 1 + streams.iter().map(|s| s.len()).sum::<usize>();
+    varint_len(len as u64) + len + varint_len(rem.len() as u64) + rem.len()
+}
+
+pub(crate) fn cluster_payload(streams: [&[u8]; 3], rem: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(cluster_payload_len(streams, rem));
+    let len = 1 + streams.iter().map(|s| s.len()).sum::<usize>();
+    write_varint(&mut out, len as u64);
+    out.push(3);
+    for stream in streams {
+        out.extend_from_slice(stream);
+    }
+    write_varint(&mut out, rem.len() as u64);
+    out.extend_from_slice(rem);
+    out
 }
 
 /// Fast size estimator for `solid_compress_multistream` (no LZ77, pure 1-pass entropy estimate).
@@ -267,7 +316,7 @@ fn find_best_match(
         }
     }
 
-    // Hash-chain search (bounds-free inner loop; input[cand + check_off] guaranteed in bounds since cand < pos)
+    // Hash-chain search. Every candidate precedes pos, so its suffix also fits.
     let mut cur = unsafe { *head.get_unchecked(h) };
     let mut steps = 0usize;
     let min_cand = pos.saturating_sub(max_window);
@@ -276,14 +325,19 @@ fn find_best_match(
     } else {
         max_chain
     };
-    let mut check_off = best_len.saturating_sub(1);
-    let mut check_byte = unsafe { *ptr.add(pos + check_off) };
+    // A strictly better match has to include the first byte past the
+    // current best. Test the four-byte suffix ending at that byte.
+    if best_len == max_len {
+        return (best_len, best_off, best_rep);
+    }
+    let suffix = |at: usize| u32::from_ne_bytes(input[at..at + 4].try_into().unwrap());
+    let mut check_off = best_len.saturating_sub(3);
+    let mut check_word = suffix(pos + check_off);
     let prev_ptr = prev.as_ptr();
 
     while cur != u32::MAX && (cur as usize) >= min_cand && steps < chain_limit {
         let cand = cur as usize;
-        // Fast reject: check last byte of current best match AND first 4 bytes at once!
-        if unsafe { *ptr.add(cand + check_off) } == check_byte {
+        if suffix(cand + check_off) == check_word {
             let cand4 = unsafe { ptr.add(cand).cast::<u32>().read_unaligned() };
             if cand4 == target4 {
                 let l = match_length_fast(input, cand, pos, max_len);
@@ -297,11 +351,11 @@ fn find_best_match(
                     best_len = l;
                     best_off = dist;
                     best_rep = 0;
-                    if best_len >= 128 {
+                    if best_len >= 128 || best_len == max_len {
                         break;
                     }
-                    check_off = best_len - 1;
-                    check_byte = unsafe { *ptr.add(pos + check_off) };
+                    check_off = best_len - 3;
+                    check_word = suffix(pos + check_off);
                 }
             }
         }
@@ -703,4 +757,25 @@ fn decompress_lz77_rans(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, QuaAud
         out.extend_from_slice(&literals[lit_idx..]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_trial_uses_existing_framing_and_requires_a_strict_win() {
+        for n in [32, 127, 128, 16383, 16384] {
+            let input: Vec<_> = (0..n).map(|i| (i % 17) as u8).collect();
+            let packed = smaller_literal_block(&input, usize::MAX).unwrap();
+            let mut pos = 0;
+            assert_eq!(solid_decompress(&packed, &mut pos).unwrap(), input);
+            assert_eq!(pos, packed.len());
+            assert!(smaller_literal_block(&input, packed.len()).is_none());
+            assert_eq!(
+                smaller_literal_block(&input, packed.len() + 1).unwrap(),
+                packed
+            );
+        }
+    }
 }

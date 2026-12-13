@@ -294,6 +294,7 @@ export async function transcodeAudioBufferToQaa(
   const qaaBytes = await encodeWavToQuaAudio(wavBytes, {
     mode,
     targetRatio,
+    compressionLevel: options.compressionLevel,
     solid,
   })
   const info = inspectQuaAudio(qaaBytes)
@@ -425,6 +426,7 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
     const qaaBytes = await encodeWavToQuaAudio(item.wavBytes, {
       mode,
       targetRatio,
+      compressionLevel: options.compressionLevel,
       solid,
     })
     const qaaBuffer = Buffer.from(qaaBytes.buffer, qaaBytes.byteOffset, qaaBytes.byteLength)
@@ -495,6 +497,7 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
         targetRatio,
       })),
       chunkBudget,
+      options.compressionLevel,
     )
 
     for (const item of shardItems) {

@@ -5,12 +5,14 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::bank::{
-    build_solid_bank, decode_bank_track, BankTrackInput, DecodedAudio, SolidBankArchive,
-    DEFAULT_SOLID_CHUNK_BUDGET,
+use crate::bank::{decode_bank_track, DecodedAudio, SolidBankArchive};
+use crate::decode_qaa;
+use crate::format::{CodecMode, QaaHeader};
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+use crate::{
+    build_solid_bank_with_level, encode_lossless_qaa_with_level, encode_lossy_vbr_qaa_with_level,
+    BankTrackInput, CompressionLevel, SamplePrecision, DEFAULT_SOLID_CHUNK_BUDGET,
 };
-use crate::format::{CodecMode, QaaHeader, SamplePrecision};
-use crate::{decode_qaa, encode_lossless_qaa, encode_lossy_vbr_qaa};
 
 struct WasmState {
     last_bytes: Vec<u8>,
@@ -170,7 +172,17 @@ fn set_err(msg: impl Into<String>) -> i32 {
     -1
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+fn compression_level(code: u32) -> Option<CompressionLevel> {
+    match code {
+        0 => Some(CompressionLevel::Standard),
+        1 => Some(CompressionLevel::High),
+        _ => None,
+    }
+}
+
 /// Encode integer PCM (`i32` little-endian array) into lossless `.qaa`.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
 #[no_mangle]
 pub unsafe extern "C" fn qaa_encode_lossless_pcm_i32(
     pcm_ptr: *const i32,
@@ -180,12 +192,45 @@ pub unsafe extern "C" fn qaa_encode_lossless_pcm_i32(
     precision_code: u32,
     solid_clusters: u32,
 ) -> i32 {
+    qaa_encode_lossless_pcm_i32_with_level(
+        pcm_ptr,
+        sample_values_len,
+        channels,
+        sample_rate,
+        precision_code,
+        solid_clusters,
+        0,
+    )
+}
+
+/// As above, with an explicit encoding level (0 = standard, 1 = high).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_encode_lossless_pcm_i32_with_level(
+    pcm_ptr: *const i32,
+    sample_values_len: usize,
+    channels: u32,
+    sample_rate: u32,
+    precision_code: u32,
+    solid_clusters: u32,
+    level: u32,
+) -> i32 {
+    let Some(level) = compression_level(level) else {
+        return set_err("invalid compression level");
+    };
     let pcm = std::slice::from_raw_parts(pcm_ptr, sample_values_len);
     let prec = match SamplePrecision::from_u8(precision_code as u8) {
         Ok(p) => p,
         Err(e) => return set_err(e.to_string()),
     };
-    match encode_lossless_qaa(pcm, channels as u8, sample_rate, prec, solid_clusters != 0) {
+    match encode_lossless_qaa_with_level(
+        pcm,
+        channels as u8,
+        sample_rate,
+        prec,
+        solid_clusters != 0,
+        level,
+    ) {
         Ok(bytes) => {
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
@@ -199,6 +244,7 @@ pub unsafe extern "C" fn qaa_encode_lossless_pcm_i32(
 }
 
 /// Encode float32 PCM (`[-1.0, 1.0]`) into Lossy VBR `.qaa` with `target_ratio`.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
 #[no_mangle]
 pub unsafe extern "C" fn qaa_encode_lossy_pcm_f32(
     pcm_ptr: *const f32,
@@ -209,15 +255,44 @@ pub unsafe extern "C" fn qaa_encode_lossy_pcm_f32(
     target_ratio: f32,
     solid_clusters: u32,
 ) -> i32 {
+    qaa_encode_lossy_pcm_f32_with_level(
+        pcm_ptr,
+        sample_values_len,
+        channels,
+        sample_rate,
+        precision_code,
+        target_ratio,
+        solid_clusters,
+        0,
+    )
+}
+
+/// As above, with an explicit encoding level (0 = standard, 1 = high).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_encode_lossy_pcm_f32_with_level(
+    pcm_ptr: *const f32,
+    sample_values_len: usize,
+    channels: u32,
+    sample_rate: u32,
+    precision_code: u32,
+    target_ratio: f32,
+    solid_clusters: u32,
+    level: u32,
+) -> i32 {
+    let Some(level) = compression_level(level) else {
+        return set_err("invalid compression level");
+    };
     let pcm = std::slice::from_raw_parts(pcm_ptr, sample_values_len);
     let prec = SamplePrecision::from_u8(precision_code as u8).unwrap_or(SamplePrecision::Int16);
-    match encode_lossy_vbr_qaa(
+    match encode_lossy_vbr_qaa_with_level(
         pcm,
         channels as u8,
         sample_rate,
         prec,
         target_ratio,
         solid_clusters != 0,
+        level,
     ) {
         Ok(bytes) => {
             STATE.with(|s| {
@@ -232,6 +307,7 @@ pub unsafe extern "C" fn qaa_encode_lossy_pcm_f32(
 }
 
 /// Encode a WAV byte buffer directly into `.qaa` (`mode: 0 = lossless, 1 = lossy VBR`).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
 #[no_mangle]
 pub unsafe extern "C" fn qaa_encode_wav_bytes(
     wav_ptr: *const u8,
@@ -240,6 +316,23 @@ pub unsafe extern "C" fn qaa_encode_wav_bytes(
     target_ratio: f32,
     solid_clusters: u32,
 ) -> i32 {
+    qaa_encode_wav_bytes_with_level(wav_ptr, wav_len, mode, target_ratio, solid_clusters, 0)
+}
+
+/// As above, with an explicit encoding level (0 = standard, 1 = high).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_encode_wav_bytes_with_level(
+    wav_ptr: *const u8,
+    wav_len: usize,
+    mode: u32,
+    target_ratio: f32,
+    solid_clusters: u32,
+    level: u32,
+) -> i32 {
+    let Some(level) = compression_level(level) else {
+        return set_err("invalid compression level");
+    };
     let wav_bytes = std::slice::from_raw_parts(wav_ptr, wav_len);
     let wav = match crate::wav::parse_wav(wav_bytes) {
         Ok(w) => w,
@@ -251,21 +344,23 @@ pub unsafe extern "C" fn qaa_encode_wav_bytes(
         } else {
             wav.precision
         };
-        encode_lossless_qaa(
+        encode_lossless_qaa_with_level(
             &wav.pcm_i32,
             wav.channels,
             wav.sample_rate,
             prec,
             solid_clusters != 0,
+            level,
         )
     } else {
-        encode_lossy_vbr_qaa(
+        encode_lossy_vbr_qaa_with_level(
             &wav.pcm_f32,
             wav.channels,
             wav.sample_rate,
             wav.precision,
             target_ratio,
             solid_clusters != 0,
+            level,
         )
     };
     match res {
@@ -417,12 +512,28 @@ pub unsafe extern "C" fn qaa_decode_mounted_bank_track(
 /// Binary wire format of `packed_ptr`:
 /// `[track_count: u32 LE]`, followed by `track_count` records of:
 /// `[key_len: u32 LE][key_utf8][mode: u32 LE (0=lossless, >0=target_ratio_x100)][wav_len: u32 LE][wav_bytes]`
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
 #[no_mangle]
 pub unsafe extern "C" fn qaa_build_solid_bank_from_wavs(
     packed_ptr: *const u8,
     packed_len: usize,
     chunk_budget: usize,
 ) -> i32 {
+    qaa_build_solid_bank_from_wavs_with_level(packed_ptr, packed_len, chunk_budget, 0)
+}
+
+/// As above, with an explicit encoding level (0 = standard, 1 = high).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_build_solid_bank_from_wavs_with_level(
+    packed_ptr: *const u8,
+    packed_len: usize,
+    chunk_budget: usize,
+    level: u32,
+) -> i32 {
+    let Some(level) = compression_level(level) else {
+        return set_err("invalid compression level");
+    };
     let buf = std::slice::from_raw_parts(packed_ptr, packed_len);
     if buf.len() < 4 {
         return set_err("packed bank input too short");
@@ -485,7 +596,7 @@ pub unsafe extern "C" fn qaa_build_solid_bank_from_wavs(
     } else {
         chunk_budget
     };
-    match build_solid_bank(&inputs, budget) {
+    match build_solid_bank_with_level(&inputs, budget, level) {
         Ok((bank_bytes, _metas)) => {
             STATE.with(|s| {
                 let mut st = s.borrow_mut();

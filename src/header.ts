@@ -5,6 +5,7 @@ export const QAA_MIME_TYPE = 'audio/x-quaaudio'
 export const QAAB_MIME_TYPE = 'application/x-quaaudio-bank'
 export const QAAR_MIME_TYPE = 'audio/x-quaaudio-ref'
 
+export type QuaAudioCompressionLevel = 'standard' | 'high'
 export type QuaAudioMode = 'lossless' | 'lossy'
 export type QuaAudioSamplePrecision = 'int8' | 'int16' | 'int24' | 'float32'
 
@@ -13,6 +14,9 @@ export interface QuaAudioEncodeOptions {
    * Compression mode. Defaults to `'lossless'` (reversible spectral IntMDCT + blank elision).
    */
   mode?: QuaAudioMode
+  /** Offline 'high' spends more build time on lossless prediction and lets VBR
+   * exceed its target ratio without changing the decoded samples. Default 'standard'. */
+  compressionLevel?: QuaAudioCompressionLevel
   /**
    * Target compression ratio relative to uncompressed PCM for `'lossy'` VBR mode (e.g. `8` = 8:1, `12` = 12:1).
    * Defaults to `8`.

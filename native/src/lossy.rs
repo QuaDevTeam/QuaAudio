@@ -23,7 +23,8 @@ use crate::dsp::spatial::{
 };
 use crate::dsp::transform::{float_imdct_overlap_add, float_mdct_frame, WindowShape};
 use crate::entropy::lz_solid::{
-    estimate_multistream_entropy_bytes, solid_compress, solid_compress_multistream,
+    cluster_payload, cluster_payload_len, estimate_multistream_entropy_bytes,
+    smaller_literal_block, solid_compress, solid_compress_multistream,
     solid_decompress_multistream,
 };
 use crate::entropy::rans::{emit_residual_band_subhdr, read_residual_band_subhdr};
@@ -37,6 +38,7 @@ use crate::simd::{
     dequantize_band_zigzag, interleave_stereo_clamp_f32, l1_dist_u8_32, quantize_band_zigzag,
     scale_f32, sum_sq_f32,
 };
+use crate::CompressionLevel;
 
 /// `log2(10) / 20` so `10^(db * 0.05) == exp2(db * LOG2_10_DIV20)`.
 const LOG2_10_DIV20: f32 = 0.166_096_4;
@@ -926,6 +928,17 @@ pub(crate) fn solve_vbr_global_q_db(
     solve_vbr_global_q_db_prepared(track, &preps, target_ratio, solid_clusters)
 }
 
+// A smaller file can move *away* from the requested ratio. The default
+// policy protects both ratio error and byte-budget error for the whole track.
+fn accept_vbr_size(raw: f64, ratio: f64, original: usize, trial: usize) -> bool {
+    let old = original as f64;
+    let new = trial as f64;
+    let budget = raw / ratio;
+    trial < original
+        && (new - budget).abs() <= (old - budget).abs()
+        && (raw / new - ratio).abs() <= (raw / old - ratio).abs()
+}
+
 pub fn encode_lossy_vbr_qaa(
     interleaved_f32: &[f32],
     channels: u8,
@@ -933,6 +946,27 @@ pub fn encode_lossy_vbr_qaa(
     precision: SamplePrecision,
     target_ratio: f32,
     solid_clusters: bool,
+) -> Result<Vec<u8>, QuaAudioError> {
+    encode_lossy_vbr_qaa_with_level(
+        interleaved_f32,
+        channels,
+        sample_rate,
+        precision,
+        target_ratio,
+        solid_clusters,
+        CompressionLevel::Standard,
+    )
+}
+
+/// Select the encoder's compression policy without changing the decoder contract.
+pub fn encode_lossy_vbr_qaa_with_level(
+    interleaved_f32: &[f32],
+    channels: u8,
+    sample_rate: u32,
+    precision: SamplePrecision,
+    target_ratio: f32,
+    solid_clusters: bool,
+    level: CompressionLevel,
 ) -> Result<Vec<u8>, QuaAudioError> {
     let ratio = target_ratio.clamp(1.2, 64.0);
     let track = analyze_lossy_track(interleaved_f32, channels, sample_rate, precision)?;
@@ -966,7 +1000,7 @@ pub fn encode_lossy_vbr_qaa(
             comp_jobs.push((c_idx, 2));
         }
     }
-    let comp_results: Vec<Vec<u8>> = par_collect(comp_jobs.len(), |j| {
+    let comp_results = par_collect(comp_jobs.len(), |j| {
         let (c_idx, sid) = comp_jobs[j];
         let parts = &parts_vec[c_idx];
         let src: &[u8] = match sid {
@@ -974,14 +1008,38 @@ pub fn encode_lossy_vbr_qaa(
             1 => &parts.quot,
             _ => &parts.micro,
         };
-        solid_compress(src, window)
+        let compressed = solid_compress(src, window);
+        let alternative = if sid == 2 {
+            smaller_literal_block(src, compressed.len())
+        } else {
+            None
+        };
+        (compressed, alternative)
     });
-    let mut comp_per_cluster: Vec<[Vec<u8>; 3]> = (0..num_clusters)
-        .map(|_| [Vec::new(), Vec::new(), Vec::new()])
-        .collect();
-    for ((c_idx, sid), bytes) in comp_jobs.into_iter().zip(comp_results.into_iter()) {
-        comp_per_cluster[c_idx][sid as usize] = bytes;
+    let mut comp_per_cluster = vec![[Vec::new(), Vec::new(), Vec::new()]; num_clusters];
+    let mut micro_alts = vec![None; num_clusters];
+    for ((i, sid), (bytes, alt)) in comp_jobs.into_iter().zip(comp_results) {
+        comp_per_cluster[i][sid as usize] = bytes;
+        if sid == 2 {
+            micro_alts[i] = alt;
+        }
     }
+
+    let use_alts = level == CompressionLevel::High || {
+        let mut original = QaaHeader::FIXED_LEN + 4 + num_clusters * 20;
+        let mut trial = original;
+        for (i, [ctrl, quot, micro]) in comp_per_cluster.iter().enumerate() {
+            let parts = &parts_vec[i];
+            if parts.flags & LOSSY_CLUSTER_ZERO == 0 {
+                let size = |m: &[u8]| cluster_payload_len([ctrl, quot, m], &parts.rem);
+                let bytes = size(micro);
+                original += bytes;
+                trial += micro_alts[i].as_deref().map_or(bytes, size);
+            }
+        }
+        let raw = interleaved_f32.len() as f64 * precision.bytes_per_sample().max(2) as f64;
+        accept_vbr_size(raw, ratio as f64, original, trial)
+    };
 
     let mut entries = Vec::with_capacity(num_clusters);
     let mut payloads = Vec::with_capacity(num_clusters);
@@ -992,17 +1050,13 @@ pub fn encode_lossy_vbr_qaa(
         let payload = if (parts.flags & LOSSY_CLUSTER_ZERO) != 0 {
             Vec::new()
         } else {
-            let [c0, c1, c2] = &comp_per_cluster[c_idx];
-            let comp_len = 1 + c0.len() + c1.len() + c2.len();
-            let mut p = Vec::with_capacity(comp_len + parts.rem.len() + 12);
-            write_varint(&mut p, comp_len as u64);
-            write_varint(&mut p, 3);
-            p.extend_from_slice(c0);
-            p.extend_from_slice(c1);
-            p.extend_from_slice(c2);
-            write_varint(&mut p, parts.rem.len() as u64);
-            p.extend_from_slice(&parts.rem);
-            p
+            let [ctrl, quot, micro] = &comp_per_cluster[c_idx];
+            let packed = if use_alts {
+                micro_alts[c_idx].as_ref().unwrap_or(micro)
+            } else {
+                micro
+            };
+            cluster_payload([ctrl, quot, packed], &parts.rem)
         };
         entries.push(ClusterEntry {
             sample_offset: (fs * FRAME_SAMPLES) as u64,
@@ -1653,4 +1707,18 @@ pub(crate) fn decode_lossy_cluster_with_offset(
     }
 
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_guards_both_byte_and_ratio_error() {
+        // 100 bytes is exact. 90 is closer than 111 by bytes, but worse by ratio.
+        assert!(accept_vbr_size(1000.0, 10.0, 111, 99));
+        assert!(!accept_vbr_size(1000.0, 10.0, 111, 90));
+        assert!(!accept_vbr_size(1000.0, 10.0, 99, 98));
+        assert!(!accept_vbr_size(1000.0, 10.0, 100, 100));
+    }
 }
