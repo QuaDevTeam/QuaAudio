@@ -1018,6 +1018,13 @@ fn parse_solid_bank_ranges(
     Ok((codebook, chunk_ranges, tracks))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BankFloatLayout {
+    InterleavedWithExactI32,
+    InterleavedF32Only,
+    PlanarF32Only,
+}
+
 fn decode_track_from_parts(
     meta: &BankTrackMeta,
     c_recs: &[ClusterSpan],
@@ -1026,6 +1033,28 @@ fn decode_track_from_parts(
     chunk_s1: &[u8],
     chunk_s2: &[u8],
     raw_r: &[u8],
+) -> Result<DecodedAudio, QuaAudioError> {
+    decode_track_from_parts_with_layout(
+        meta,
+        c_recs,
+        codebook,
+        chunk_s0,
+        chunk_s1,
+        chunk_s2,
+        raw_r,
+        BankFloatLayout::InterleavedWithExactI32,
+    )
+}
+
+fn decode_track_from_parts_with_layout(
+    meta: &BankTrackMeta,
+    c_recs: &[ClusterSpan],
+    codebook: Option<&[[u8; NUM_BANDS]; 256]>,
+    chunk_s0: &[u8],
+    chunk_s1: &[u8],
+    chunk_s2: &[u8],
+    raw_r: &[u8],
+    layout: BankFloatLayout,
 ) -> Result<DecodedAudio, QuaAudioError> {
     let ch = meta.channels as usize;
     let total_samples = meta.total_samples as usize;
@@ -1041,7 +1070,9 @@ fn decode_track_from_parts(
             precision: meta.precision,
             mode: meta.mode,
             total_samples: meta.total_samples,
-            pcm_i32: if meta.mode == CodecMode::Lossless {
+            pcm_i32: if meta.mode == CodecMode::Lossless
+                && layout == BankFloatLayout::InterleavedWithExactI32
+            {
                 Some(vec![0i32; total_samples * ch])
             } else {
                 None
@@ -1091,14 +1122,29 @@ fn decode_track_from_parts(
                     "QAAB lossless track CRC32 mismatch".into(),
                 ));
             }
-            let pcm_f32 = crate::pcm_i32_to_f32(&out_i32, meta.precision);
+            let (pcm_i32, pcm_f32) = match layout {
+                BankFloatLayout::InterleavedWithExactI32 => {
+                    let floats = crate::pcm_i32_to_f32(&out_i32, meta.precision);
+                    (Some(out_i32), floats)
+                }
+                BankFloatLayout::InterleavedF32Only => {
+                    let floats = crate::pcm_i32_to_f32(&out_i32, meta.precision);
+                    drop(out_i32);
+                    (None, floats)
+                }
+                BankFloatLayout::PlanarF32Only => {
+                    let floats = crate::pcm_i32_to_planar_f32(&out_i32, ch, meta.precision);
+                    drop(out_i32);
+                    (None, floats)
+                }
+            };
             Ok(DecodedAudio {
                 sample_rate: meta.sample_rate,
                 channels: meta.channels,
                 precision: meta.precision,
                 mode: meta.mode,
                 total_samples: meta.total_samples,
-                pcm_i32: Some(out_i32),
+                pcm_i32,
                 pcm_f32,
             })
         }
@@ -1150,7 +1196,15 @@ fn decode_track_from_parts(
 
             let lead = meta.leading_silent_samples as usize;
             let mut out_f32 = vec![0.0f32; total_samples * ch];
-            if ch == 2 {
+            if layout == BankFloatLayout::PlanarF32Only && ch > 1 {
+                for c in 0..ch {
+                    let dst_ch = &mut out_f32[c * total_samples..(c + 1) * total_samples];
+                    let src_ch = &ola[c];
+                    for i in 0..active_samples {
+                        dst_ch[lead + i] = src_ch[FRAME_SAMPLES + i].clamp(-1.0, 1.0);
+                    }
+                }
+            } else if ch == 2 {
                 crate::simd::interleave_stereo_clamp_f32(
                     &ola[0][FRAME_SAMPLES..FRAME_SAMPLES + active_samples],
                     &ola[1][FRAME_SAMPLES..FRAME_SAMPLES + active_samples],
@@ -1214,6 +1268,24 @@ impl SolidBankArchive {
     }
 
     pub fn decode_track(&self, track_key: &str) -> Result<DecodedAudio, QuaAudioError> {
+        self.decode_track_with_layout(track_key, BankFloatLayout::InterleavedWithExactI32)
+    }
+
+    /// Decode interleaved `f32` PCM for playback while immediately dropping intermediate lossless `i32` buffers.
+    pub fn decode_track_f32_only(&self, track_key: &str) -> Result<DecodedAudio, QuaAudioError> {
+        self.decode_track_with_layout(track_key, BankFloatLayout::InterleavedF32Only)
+    }
+
+    /// Decode planar channel-contiguous `f32` PCM (`[ch0..., ch1...]`) directly for WebAudio `AudioBuffer`.
+    pub fn decode_track_planar_f32(&self, track_key: &str) -> Result<DecodedAudio, QuaAudioError> {
+        self.decode_track_with_layout(track_key, BankFloatLayout::PlanarF32Only)
+    }
+
+    fn decode_track_with_layout(
+        &self,
+        track_key: &str,
+        layout: BankFloatLayout,
+    ) -> Result<DecodedAudio, QuaAudioError> {
         let &idx = self.key_index.get(track_key).ok_or_else(|| {
             QuaAudioError::InvalidFormat(format!("track \"{track_key}\" not found in QAAB bank"))
         })?;
@@ -1223,7 +1295,7 @@ impl SolidBankArchive {
             .saturating_sub(meta.leading_silent_samples)
             .saturating_sub(meta.trailing_silent_samples) as usize;
         if active_samples == 0 || c_recs.is_empty() {
-            return decode_track_from_parts(
+            return decode_track_from_parts_with_layout(
                 meta,
                 c_recs,
                 self.codebook.as_ref(),
@@ -1231,6 +1303,7 @@ impl SolidBankArchive {
                 &[],
                 &[],
                 &[],
+                layout,
             );
         }
 
@@ -1284,7 +1357,7 @@ impl SolidBankArchive {
             }
         };
 
-        decode_track_from_parts(
+        decode_track_from_parts_with_layout(
             meta,
             c_recs,
             self.codebook.as_ref(),
@@ -1292,6 +1365,7 @@ impl SolidBankArchive {
             &chunk.1,
             &chunk.2,
             raw_r,
+            layout,
         )
     }
 }

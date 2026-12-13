@@ -134,6 +134,7 @@ export function decodeBytes(wasm: QuaAudioDecoderExports, qaaBytes: Uint8Array):
     return readLastDecodedAudio(wasm)
   }
   finally {
+    wasm.qaa_release_last_output()
     wasm.qaa_dealloc(ptr, Math.max(1, qaaBytes.byteLength))
   }
 }
@@ -168,6 +169,7 @@ export function decodeTrack(
     return readLastDecodedAudio(wasm)
   }
   finally {
+    wasm.qaa_release_last_output()
     wasm.qaa_dealloc(keyPtr, Math.max(1, keyBytes.byteLength))
   }
 }
@@ -251,4 +253,176 @@ export function encodeDecodedToWav(decoded: DecodedQuaAudio): Uint8Array {
   }
 
   return out
+}
+
+export interface PlanarFloatDecodeView {
+  sampleRate: number
+  channels: number
+  totalSamples: number
+  getChannelView: (channel: number) => Float32Array
+}
+
+function consumeLastPlanarF32<T>(
+  wasm: QuaAudioDecoderExports,
+  consume: (view: PlanarFloatDecodeView) => T,
+): T {
+  try {
+    const sampleRate = wasm.qaa_last_sample_rate() >>> 0
+    const channels = wasm.qaa_last_channels() >>> 0
+    const lo = wasm.qaa_last_total_samples_lo() >>> 0
+    const hi = wasm.qaa_last_total_samples_hi() >>> 0
+    const totalSamples = hi * 4294967296 + lo
+    const f32Ptr = wasm.qaa_last_f32_ptr()
+    return consume({
+      sampleRate,
+      channels,
+      totalSamples,
+      getChannelView: (channel: number) =>
+        new Float32Array(wasm.memory.buffer, f32Ptr + channel * totalSamples * 4, totalSamples),
+    })
+  }
+  finally {
+    wasm.qaa_release_last_output()
+  }
+}
+
+/**
+ * Decode a `.qaa` payload directly into planar `Float32Array` views over WASM memory with zero
+ * intermediate JS heap allocations and immediate WASM buffer reclamation after `consume` returns.
+ */
+export function decodePlanar<T>(
+  wasm: QuaAudioDecoderExports,
+  qaaBytes: Uint8Array,
+  consume: (view: PlanarFloatDecodeView) => T,
+): T {
+  const ptr = copyBytesToWasm(wasm, qaaBytes)
+  try {
+    const rc = wasm.qaa_decode_bytes_planar_f32(ptr, qaaBytes.byteLength)
+    if (rc !== 0) {
+      throw new Error(readLastError(wasm))
+    }
+    return consumeLastPlanarF32(wasm, consume)
+  }
+  finally {
+    wasm.qaa_dealloc(ptr, Math.max(1, qaaBytes.byteLength))
+  }
+}
+
+/**
+ * Decode a `.qaab` solid bank track directly into planar `Float32Array` views over WASM memory
+ * with zero intermediate JS heap allocations and immediate WASM buffer reclamation.
+ */
+export function decodePlanarTrack<T>(
+  decoder: QuaAudioDecoderExports,
+  bankBytes: Uint8Array,
+  trackKey: string,
+  consume: (view: PlanarFloatDecodeView) => T,
+): T {
+  const cached = mountedBankHandles.get(bankBytes)
+  const wasm = cached?.wasm ?? decoder
+  const keyBytes = utf8Encoder.encode(trackKey)
+  const keyPtr = copyBytesToWasm(wasm, keyBytes)
+  try {
+    let bankId = cached?.id ?? mountBankInWasm(wasm, bankBytes)
+    let rc = wasm.qaa_decode_mounted_bank_track_planar_f32(bankId, keyPtr, keyBytes.byteLength)
+    if (rc === -2) {
+      bankId = mountBankInWasm(wasm, bankBytes)
+      rc = wasm.qaa_decode_mounted_bank_track_planar_f32(bankId, keyPtr, keyBytes.byteLength)
+    }
+    if (rc !== 0) {
+      throw new Error(readLastError(wasm))
+    }
+    return consumeLastPlanarF32(wasm, consume)
+  }
+  finally {
+    wasm.qaa_dealloc(keyPtr, Math.max(1, keyBytes.byteLength))
+  }
+}
+
+export interface QuaAudioStreamHandle {
+  readonly sampleRate: number
+  readonly channels: number
+  readonly totalSamples: number
+  readonly durationSeconds: number
+  readonly closed: boolean
+  seekToSample: (sampleIndex: number) => void
+  readPlanarFramesToConsumer: <T>(
+    maxFrames: number,
+    consume: (frames: number, getChannelView: (channel: number) => Float32Array) => T,
+  ) => T
+  close: () => void
+}
+
+/**
+ * Open a memory-bounded cluster-by-cluster `.qaa` stream decoder backed by WASM `QaaStreamDecoder`.
+ */
+export function openStream(wasm: QuaAudioDecoderExports, qaaBytes: Uint8Array): QuaAudioStreamHandle {
+  const ptr = copyBytesToWasm(wasm, qaaBytes)
+  let streamId = 0
+  try {
+    streamId = wasm.qaa_stream_open(ptr, qaaBytes.byteLength)
+    if (streamId <= 0) {
+      throw new Error(readLastError(wasm))
+    }
+  }
+  finally {
+    wasm.qaa_dealloc(ptr, Math.max(1, qaaBytes.byteLength))
+  }
+
+  const sampleRate = wasm.qaa_last_sample_rate() >>> 0
+  const channels = wasm.qaa_last_channels() >>> 0
+  const lo = wasm.qaa_last_total_samples_lo() >>> 0
+  const hi = wasm.qaa_last_total_samples_hi() >>> 0
+  const totalSamples = hi * 4294967296 + lo
+  const durationSeconds = sampleRate > 0 ? totalSamples / sampleRate : 0
+  let isClosed = false
+
+  return {
+    sampleRate,
+    channels,
+    totalSamples,
+    durationSeconds,
+    get closed() {
+      return isClosed
+    },
+    seekToSample(sampleIndex: number) {
+      if (isClosed) {
+        return
+      }
+      const clamped = Math.max(0, Math.min(totalSamples, Math.floor(sampleIndex)))
+      const sLo = clamped >>> 0
+      const sHi = Math.floor(clamped / 4294967296) >>> 0
+      const rc = wasm.qaa_stream_seek(streamId, sLo, sHi)
+      if (rc !== 0) {
+        throw new Error(readLastError(wasm))
+      }
+    },
+    readPlanarFramesToConsumer<T>(
+      maxFrames: number,
+      consume: (frames: number, getChannelView: (channel: number) => Float32Array) => T,
+    ): T {
+      if (isClosed || maxFrames <= 0) {
+        return consume(0, () => new Float32Array(0))
+      }
+      const frames = wasm.qaa_stream_read_planar_f32(streamId, Math.floor(maxFrames))
+      if (frames < 0) {
+        throw new Error(readLastError(wasm))
+      }
+      try {
+        const f32Ptr = wasm.qaa_last_f32_ptr()
+        return consume(frames, (channel: number) =>
+          new Float32Array(wasm.memory.buffer, f32Ptr + channel * frames * 4, frames))
+      }
+      finally {
+        wasm.qaa_release_last_output()
+      }
+    },
+    close() {
+      if (isClosed) {
+        return
+      }
+      isClosed = true
+      wasm.qaa_stream_close(streamId)
+    },
+  }
 }

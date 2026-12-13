@@ -2,6 +2,17 @@ export interface QuaAudioDecoderExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory
   qaa_alloc: (len: number) => number
   qaa_dealloc: (ptr: number, cap: number) => void
+  qaa_release_last_output: () => void
+  qaa_decode_bytes_planar_f32: (ptr: number, len: number) => number
+  qaa_decode_mounted_bank_track_planar_f32: (
+    bankId: number,
+    keyPtr: number,
+    keyLen: number,
+  ) => number
+  qaa_stream_open: (ptr: number, len: number) => number
+  qaa_stream_seek: (streamId: number, sampleLo: number, sampleHi: number) => number
+  qaa_stream_read_planar_f32: (streamId: number, maxFrames: number) => number
+  qaa_stream_close: (streamId: number) => void
   qaa_last_bytes_ptr: () => number
   qaa_last_bytes_len: () => number
   qaa_last_f32_ptr: () => number

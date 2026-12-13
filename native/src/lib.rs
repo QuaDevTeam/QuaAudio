@@ -53,6 +53,48 @@ pub fn pcm_i32_to_f32(pcm: &[i32], precision: SamplePrecision) -> Vec<f32> {
     out
 }
 
+/// Convert interleaved integer PCM directly into planar channel-contiguous `f32` (`[ch0..., ch1...]`).
+pub fn pcm_i32_to_planar_f32(pcm: &[i32], channels: usize, precision: SamplePrecision) -> Vec<f32> {
+    let scale = match precision {
+        SamplePrecision::Int8 => 1.0 / 128.0,
+        SamplePrecision::Int16 => 1.0 / 32768.0,
+        SamplePrecision::Int24 | SamplePrecision::Float32 => 1.0 / 8_388_608.0,
+    };
+    let ch = channels.max(1);
+    if ch == 1 {
+        return pcm
+            .iter()
+            .map(|&s| (s as f32 * scale).clamp(-1.0, 1.0))
+            .collect();
+    }
+    let frames = pcm.len() / ch;
+    let mut out = vec![0.0f32; frames * ch];
+    for i in 0..frames {
+        let src_base = i * ch;
+        for c in 0..ch {
+            out[c * frames + i] = (pcm[src_base + c] as f32 * scale).clamp(-1.0, 1.0);
+        }
+    }
+    out
+}
+
+/// Convert interleaved `f32` PCM into planar channel-contiguous `f32` (`[ch0..., ch1...]`).
+pub fn interleaved_f32_to_planar(pcm: &[f32], channels: usize) -> Vec<f32> {
+    let ch = channels.max(1);
+    if ch <= 1 {
+        return pcm.to_vec();
+    }
+    let frames = pcm.len() / ch;
+    let mut out = vec![0.0f32; frames * ch];
+    for i in 0..frames {
+        let src_base = i * ch;
+        for c in 0..ch {
+            out[c * frames + i] = pcm[src_base + c];
+        }
+    }
+    out
+}
+
 /// Unified `.qaa` decoder returning normalized `f32` PCM (plus exact `i32` PCM when `Lossless`).
 pub fn decode_qaa(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError> {
     let header = QaaHeader::decode(bytes)?;
@@ -83,6 +125,58 @@ pub fn decode_qaa(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError> {
             })
         }
     }
+}
+
+/// Playback-oriented `.qaa` decoder that drops intermediate lossless `i32` buffers immediately,
+/// returning only normalized interleaved `f32` PCM (`pcm_i32: None`).
+pub fn decode_qaa_f32_only(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError> {
+    let header = QaaHeader::decode(bytes)?;
+    let floats = match header.mode {
+        CodecMode::Lossless => {
+            let ints = decode_lossless_qaa(bytes, &header)?;
+            pcm_i32_to_f32(&ints, header.precision)
+        }
+        CodecMode::LossyVbr { .. } => decode_lossy_vbr_qaa(bytes, &header)?,
+    };
+    Ok(DecodedAudio {
+        sample_rate: header.sample_rate,
+        channels: header.channels,
+        precision: header.precision,
+        mode: header.mode,
+        total_samples: header.total_samples,
+        pcm_i32: None,
+        pcm_f32: floats,
+    })
+}
+
+/// WebAudio-oriented `.qaa` decoder returning planar channel-contiguous `f32` PCM (`[ch0..., ch1...]`)
+/// and immediately releasing intermediate `i32` / interleaved buffers (`pcm_i32: None`).
+pub fn decode_qaa_planar_f32(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError> {
+    let header = QaaHeader::decode(bytes)?;
+    let ch = header.channels as usize;
+    let floats = match header.mode {
+        CodecMode::Lossless => {
+            let ints = decode_lossless_qaa(bytes, &header)?;
+            pcm_i32_to_planar_f32(&ints, ch, header.precision)
+        }
+        CodecMode::LossyVbr { .. } => {
+            let interleaved = decode_lossy_vbr_qaa(bytes, &header)?;
+            if ch <= 1 {
+                interleaved
+            } else {
+                interleaved_f32_to_planar(&interleaved, ch)
+            }
+        }
+    };
+    Ok(DecodedAudio {
+        sample_rate: header.sample_rate,
+        channels: header.channels,
+        precision: header.precision,
+        mode: header.mode,
+        total_samples: header.total_samples,
+        pcm_i32: None,
+        pcm_f32: floats,
+    })
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import * as headerOnly from '../src/header.js'
 import {
   decodeQuaAudio,
+  decodeQuaAudioPlanarToConsumer,
+  openQuaAudioStream,
   decodeSolidBankTrack,
   encodeDecodedToWav,
   encodePcmToQuaAudio,
@@ -18,7 +20,8 @@ import {
   QUA_AUDIO_SOLID_BANK_NAME,
   QuaAudioPlugin,
 } from '../src/quack.js'
-import { decodeQuaAudioToAudioBuffer } from '../src/web-audio.js'
+import { decodeQuaAudioToAudioBuffer, openQuaAudioWebStream } from '../src/web-audio.js'
+import { getQuaAudioWasmSync } from '../src/wasm-loader.js'
 
 function makeFakeAudioContext() {
   return {
@@ -336,5 +339,70 @@ describe('@quajs/quaaudio cleanroom WASM codec & solid bank', () => {
     const decEvicted = await decodeSolidBankTrack(copies[0]!, ptr0.trackKey)
     expect(Array.from(decEvicted.exactPcmI32!)).toEqual(Array.from(sfxA.ints))
     await Promise.all(copies.map(c => unmountSolidBank(c)))
+  })
+
+  it('releases temporary WASM decode buffers immediately and supports chunked openQuaAudioWebStream seeking', async () => {
+    const sampleRate = 24_000
+    const channels = 2
+    const frames = sampleRate * 4 // 4 seconds stereo
+    const pcm = new Int16Array(frames * channels)
+    for (let i = 0; i < frames; i++) {
+      const t = i / sampleRate
+      pcm[i * 2] = Math.round(Math.sin(2 * Math.PI * 330 * t) * 12_000)
+      pcm[i * 2 + 1] = Math.round(Math.cos(2 * Math.PI * 440 * t) * 10_000)
+    }
+
+    const qaa = await encodePcmToQuaAudio(pcm, { sampleRate, channels })
+    const ctx = makeFakeAudioContext()
+    const fullBuffer = await decodeQuaAudioToAudioBuffer(ctx, qaa)
+    expect(fullBuffer.length).toBe(frames)
+
+    const wasm = getQuaAudioWasmSync()!
+    // The WebAudio entry uses the decoder-only instance. Verify the full
+    // codec's borrowed views and release path on the instance inspected here.
+    await expect(decodeQuaAudioPlanarToConsumer(qaa, view => {
+      expect(wasm.qaa_last_f32_len()).toBe(frames * channels)
+      expect(view.getChannelView(1)[10]).toBe(fullBuffer.getChannelData(1)[10])
+      throw new Error('consumer failed')
+    })).rejects.toThrow('consumer failed')
+    expect(wasm.qaa_last_f32_len()).toBe(0)
+    const handle = await openQuaAudioStream(qaa)
+    handle.readPlanarFramesToConsumer(128, count => {
+      expect(wasm.qaa_last_f32_len()).toBe(count * channels)
+    })
+    handle.close()
+    expect(wasm.qaa_last_f32_len()).toBe(0)
+    expect(wasm.qaa_last_i32_len()).toBe(0)
+    expect(wasm.qaa_last_bytes_len()).toBe(0)
+
+    const stream = await openQuaAudioWebStream(qaa)
+    expect(stream.sampleRate).toBe(sampleRate)
+    expect(stream.channels).toBe(channels)
+    expect(stream.totalSamples).toBe(frames)
+    expect(stream.durationSeconds).toBeCloseTo(4, 3)
+
+    const firstChunk = stream.readChunkAudioBuffer(ctx, sampleRate)
+    expect(firstChunk).not.toBeNull()
+    expect(firstChunk!.length).toBe(sampleRate)
+    expect(Array.from(firstChunk!.getChannelData(0).subarray(0, 64))).toEqual(
+      Array.from(fullBuffer.getChannelData(0).subarray(0, 64)),
+    )
+
+    stream.seekSeconds(2)
+    const midChunk = stream.readChunkAudioBuffer(ctx, sampleRate)
+    expect(midChunk).not.toBeNull()
+    expect(midChunk!.length).toBe(sampleRate)
+    expect(Array.from(midChunk!.getChannelData(1).subarray(0, 64))).toEqual(
+      Array.from(fullBuffer.getChannelData(1).subarray(sampleRate * 2, sampleRate * 2 + 64)),
+    )
+
+    // Drain to EOF
+    const lastChunk = stream.readChunkAudioBuffer(ctx, sampleRate)
+    expect(lastChunk!.length).toBe(sampleRate)
+    expect(stream.readChunkAudioBuffer(ctx, sampleRate)).toBeNull()
+
+    stream.close()
+    expect(stream.closed).toBe(true)
+    expect(wasm.qaa_last_f32_len()).toBe(0)
   })
 })

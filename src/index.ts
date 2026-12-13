@@ -6,8 +6,8 @@ import type {
   QuaAudioPointerInfo,
   QuaAudioSamplePrecision,
 } from './header.js'
-import type { DecodedQuaAudio } from './decoder-core.js'
-import { copyBytesToWasm, decodeBytes, decodeTrack, readLastError } from './decoder-core.js'
+import type { DecodedQuaAudio, PlanarFloatDecodeView, QuaAudioStreamHandle } from './decoder-core.js'
+import { copyBytesToWasm, decodeBytes, decodePlanar, decodePlanarTrack, decodeTrack, openStream, readLastError } from './decoder-core.js'
 import type { QuaAudioWasmExports } from './wasm-loader.js'
 import {
   createQuaAudioPointer,
@@ -72,11 +72,16 @@ function compressionCode(level: QuaAudioCompressionLevel = 'standard'): number {
 }
 
 function readLastBytes(wasm: QuaAudioWasmExports): Uint8Array {
-  const ptr = wasm.qaa_last_bytes_ptr()
-  const len = wasm.qaa_last_bytes_len()
-  const out = new Uint8Array(len)
-  out.set(new Uint8Array(wasm.memory.buffer, ptr, len))
-  return out
+  try {
+    const ptr = wasm.qaa_last_bytes_ptr()
+    const len = wasm.qaa_last_bytes_len()
+    const out = new Uint8Array(len)
+    out.set(new Uint8Array(wasm.memory.buffer, ptr, len))
+    return out
+  }
+  finally {
+    wasm.qaa_release_last_output()
+  }
 }
 
 /**
@@ -212,6 +217,28 @@ export async function decodeSolidBankTrack(
   trackKey: string,
 ): Promise<DecodedQuaAudio> {
   return decodeTrack(await initQuaAudioWasm(), bankBytes, trackKey)
+}
+
+export type { PlanarFloatDecodeView, QuaAudioStreamHandle } from './decoder-core.js'
+
+/** Channel views borrow WASM memory only for the synchronous duration of consume. */
+export async function decodeQuaAudioPlanarToConsumer<T>(
+  qaaBytes: Uint8Array,
+  consume: (view: PlanarFloatDecodeView) => T,
+): Promise<T> {
+  return decodePlanar(await initQuaAudioWasm(), qaaBytes, consume)
+}
+
+export async function decodeSolidBankTrackPlanarToConsumer<T>(
+  bankBytes: Uint8Array,
+  trackKey: string,
+  consume: (view: PlanarFloatDecodeView) => T,
+): Promise<T> {
+  return decodePlanarTrack(await initQuaAudioWasm(), bankBytes, trackKey, consume)
+}
+
+export async function openQuaAudioStream(qaaBytes: Uint8Array): Promise<QuaAudioStreamHandle> {
+  return openStream(await initQuaAudioWasm(), qaaBytes)
 }
 
 /**

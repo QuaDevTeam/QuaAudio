@@ -13,6 +13,7 @@ use crate::{
     build_solid_bank_with_level, encode_lossless_qaa_with_level, encode_lossy_vbr_qaa_with_level,
     BankTrackInput, CompressionLevel, SamplePrecision, DEFAULT_SOLID_CHUNK_BUDGET,
 };
+use crate::{decode_qaa_planar_f32, interleaved_f32_to_planar, QaaStreamDecoder};
 
 struct WasmState {
     last_bytes: Vec<u8>,
@@ -27,6 +28,8 @@ struct WasmState {
     has_exact_i32: bool,
     mounted_banks: Vec<(u32, SolidBankArchive)>,
     next_bank_id: u32,
+    streams: Vec<(u32, QaaStreamDecoder)>,
+    next_stream_id: u32,
 }
 
 impl Default for WasmState {
@@ -44,6 +47,8 @@ impl Default for WasmState {
             has_exact_i32: false,
             mounted_banks: Vec::with_capacity(4),
             next_bank_id: 1,
+            streams: Vec::new(),
+            next_stream_id: 1,
         }
     }
 }
@@ -64,7 +69,7 @@ fn store_decoded_audio(dec: DecodedAudio) {
             st.last_i32 = ints;
             st.has_exact_i32 = true;
         } else {
-            st.last_i32.clear();
+            st.last_i32 = Vec::new();
             st.has_exact_i32 = false;
         }
         st.last_error.clear();
@@ -88,6 +93,19 @@ pub unsafe extern "C" fn qaa_dealloc(ptr: *mut u8, cap: usize) {
     if !ptr.is_null() && cap > 0 {
         drop(Vec::from_raw_parts(ptr, 0, cap));
     }
+}
+
+/// Immediately drop and reclaim internal output vectors (`last_bytes`, `last_f32`, `last_i32`)
+/// inside WASM heap once JS has copied out the result, preventing decoded PCM from staying pinned.
+#[no_mangle]
+pub extern "C" fn qaa_release_last_output() {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.last_bytes = Vec::new();
+        st.last_f32 = Vec::new();
+        st.last_i32 = Vec::new();
+        st.has_exact_i32 = false;
+    });
 }
 
 #[no_mangle]
@@ -418,6 +436,20 @@ pub unsafe extern "C" fn qaa_decode_bytes(ptr: *const u8, len: usize) -> i32 {
     }
 }
 
+/// Decode `.qaa` bytes directly into planar channel-contiguous `last_f32` (`[ch0..., ch1...]`)
+/// without retaining `last_i32`, tailored for zero-copy WebAudio `AudioBuffer` population.
+#[no_mangle]
+pub unsafe extern "C" fn qaa_decode_bytes_planar_f32(ptr: *const u8, len: usize) -> i32 {
+    let bytes = std::slice::from_raw_parts(ptr, len);
+    match decode_qaa_planar_f32(bytes) {
+        Ok(dec) => {
+            store_decoded_audio(dec);
+            0
+        }
+        Err(e) => set_err(e.to_string()),
+    }
+}
+
 /// Decode a named track from a `.qaab` solid bank into `last_f32` (and `last_i32` if lossless).
 #[no_mangle]
 pub unsafe extern "C" fn qaa_decode_bank_track(
@@ -506,6 +538,135 @@ pub unsafe extern "C" fn qaa_decode_mounted_bank_track(
         }
         Err(code) => code,
     }
+}
+
+/// Decode a track from a mounted `.qaab` solid bank directly into planar `last_f32` (`[ch0..., ch1...]`)
+/// while dropping intermediate `i32` buffers immediately.
+#[no_mangle]
+pub unsafe extern "C" fn qaa_decode_mounted_bank_track_planar_f32(
+    bank_id: u32,
+    key_ptr: *const u8,
+    key_len: usize,
+) -> i32 {
+    let key = match std::str::from_utf8(std::slice::from_raw_parts(key_ptr, key_len)) {
+        Ok(k) => k,
+        Err(_) => return set_err("invalid UTF-8 track key"),
+    };
+    let result = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let Some(pos) = st.mounted_banks.iter().position(|(id, _)| *id == bank_id) else {
+            return Err(-2);
+        };
+        let entry = st.mounted_banks.remove(pos);
+        let decoded = entry.1.decode_track_planar_f32(key);
+        st.mounted_banks.push(entry);
+        match decoded {
+            Ok(dec) => Ok(dec),
+            Err(e) => {
+                st.last_error = e.to_string();
+                Err(-1)
+            }
+        }
+    });
+    match result {
+        Ok(dec) => {
+            store_decoded_audio(dec);
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+/// Open a memory-bounded cluster-streaming `.qaa` decoder inside WASM (`O(1)` cluster working set).
+/// Populates header metadata (`qaa_last_sample_rate`, `qaa_last_channels`, `qaa_last_total_samples_*`)
+/// and returns a positive `stream_id`, or `-1` on error.
+#[no_mangle]
+pub unsafe extern "C" fn qaa_stream_open(ptr: *const u8, len: usize) -> i32 {
+    let raw = Arc::<[u8]>::from(std::slice::from_raw_parts(ptr, len));
+    let decoder = match QaaStreamDecoder::new(raw) {
+        Ok(d) => d,
+        Err(e) => return set_err(e.to_string()),
+    };
+    let h = decoder.header().clone();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let id = st.next_stream_id;
+        st.next_stream_id = st.next_stream_id.wrapping_add(1).max(1);
+        st.sample_rate = h.sample_rate;
+        st.channels = h.channels as u32;
+        st.total_samples = h.total_samples;
+        st.precision = h.precision as u32;
+        st.mode = match h.mode {
+            CodecMode::Lossless => 0,
+            CodecMode::LossyVbr { target_ratio_x100 } => target_ratio_x100,
+        };
+        st.streams.push((id, decoder));
+        st.last_error.clear();
+        id as i32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn qaa_stream_seek(stream_id: u32, sample_lo: u32, sample_hi: u32) -> i32 {
+    let target = ((sample_hi as u64) << 32) | (sample_lo as u64);
+    let res = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let Some((_, dec)) = st.streams.iter_mut().find(|(id, _)| *id == stream_id) else {
+            return Err("unknown QaaStreamDecoder handle".to_string());
+        };
+        dec.seek_to_sample(target).map_err(|e| e.to_string())
+    });
+    match res {
+        Ok(()) => 0,
+        Err(msg) => set_err(msg),
+    }
+}
+
+/// Read up to `max_frames` frames from `stream_id` into planar `last_f32` (`[ch0..., ch1...]`).
+/// Returns the number of frames read (`0` at EOF), or `-1` on error.
+#[no_mangle]
+pub extern "C" fn qaa_stream_read_planar_f32(stream_id: u32, max_frames: usize) -> i32 {
+    if max_frames == 0 {
+        STATE.with(|s| s.borrow_mut().last_f32.clear());
+        return 0;
+    }
+    let res = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let Some((_, dec)) = st.streams.iter_mut().find(|(id, _)| *id == stream_id) else {
+            return Err("unknown QaaStreamDecoder handle".to_string());
+        };
+        let ch = (dec.header().channels as usize).max(1);
+        let sr = dec.header().sample_rate;
+        let mut interleaved = vec![0.0f32; max_frames.saturating_mul(ch)];
+        let vals = dec
+            .read_interleaved_f32(&mut interleaved)
+            .map_err(|e| e.to_string())?;
+        let frames = vals / ch;
+        interleaved.truncate(frames * ch);
+        let planar = if ch <= 1 {
+            interleaved
+        } else {
+            interleaved_f32_to_planar(&interleaved, ch)
+        };
+        st.channels = ch as u32;
+        st.sample_rate = sr;
+        st.last_f32 = planar;
+        st.last_i32 = Vec::new();
+        st.has_exact_i32 = false;
+        st.last_error.clear();
+        Ok(frames as i32)
+    });
+    match res {
+        Ok(frames) => frames,
+        Err(msg) => set_err(msg),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qaa_stream_close(stream_id: u32) {
+    STATE.with(|s| {
+        s.borrow_mut().streams.retain(|(id, _)| *id != stream_id);
+    });
 }
 
 /// Build a `.qaab` solid bank from packed WAV inputs:
