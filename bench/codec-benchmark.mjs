@@ -1,7 +1,9 @@
+import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   buildSolidBankFromWavs,
   decodeQuaAudio,
@@ -179,9 +181,43 @@ function measureHighFreqAndSpatialMetrics(orig, test, sampleRate = 48000) {
   }
 }
 
+// Compare against a separately built revision on the same machine. Identical
+// float bits imply the same input to every spectral and spatial metric below.
+function checkPlayback(label, reference, actual) {
+  for (const field of ['sampleRate', 'channels', 'precision', 'mode', 'totalSamples'])
+    assert.equal(actual[field], reference[field], label + ' ' + field)
+  for (const field of reference.mode === 'lossless' ? ['exactPcmI32', 'interleavedF32'] : ['interleavedF32']) {
+    const bytes = a => Buffer.from(a.buffer, a.byteOffset, a.byteLength)
+    assert.ok(bytes(reference[field]).equals(bytes(actual[field])), label + ' changed ' + field)
+  }
+}
+
 async function main() {
   const compressionLevel = process.argv.includes('--high-compression') ? 'high' : 'standard'
   console.log('QuaAudio compression level', compressionLevel)
+  const baselineArg = process.argv.find(arg => arg.startsWith('--baseline='))
+  const baseline = baselineArg ? await import(pathToFileURL(baselineArg.slice('--baseline='.length)).href) : null
+  async function encodeChecked(label, pcm, options) {
+    const encoded = await encodePcmToQuaAudio(pcm, { ...options, compressionLevel })
+    if (!baseline) return encoded
+    const original = await baseline.encodePcmToQuaAudio(pcm, options)
+    assert.ok(encoded.length <= original.length, label + ' grew')
+    if (options.mode === 'lossy' && compressionLevel === 'standard') {
+      // All VBR fixtures use int16 reference PCM.
+      const raw = pcm.length * 2
+      const target = options.targetRatio
+      const byteError = size => Math.abs(size - raw / target)
+      const ratioError = size => Math.abs(raw / size - target)
+      assert.ok(byteError(encoded.length) <= byteError(original.length), label + ' byte error')
+      assert.ok(ratioError(encoded.length) <= ratioError(original.length), label + ' ratio error')
+    }
+    const reference = await baseline.decodeQuaAudio(original)
+    checkPlayback(label, reference, await baseline.decodeQuaAudio(encoded))
+    checkPlayback(label, reference, await decodeQuaAudio(encoded))
+    checkPlayback(label, reference, await decodeQuaAudio(original))
+    return encoded
+  }
+
   const dir = mkdtempSync(join(tmpdir(), 'quaaudio-bench-'))
   try {
     const sr = 48_000
@@ -209,7 +245,7 @@ async function main() {
     writeFileSync(voiceWavPath, voiceWav)
     execFileSync('ffmpeg', ['-y', '-v', 'error', '-i', voiceWavPath, '-c:a', 'flac', '-compression_level', '8', voiceFlacPath])
     const voiceFlacSize = readFileSync(voiceFlacPath).byteLength
-    const voiceQaa = await encodePcmToQuaAudio(voicePcm, { sampleRate: sr, channels: 2, mode: 'lossless', compressionLevel })
+    const voiceQaa = await encodeChecked('voice', voicePcm, { sampleRate: sr, channels: 2, mode: 'lossless' })
     const voiceDec = await decodeQuaAudio(voiceQaa)
     let maxDiff = 0
     for (let i = 0; i < voicePcm.length; i++) {
@@ -237,13 +273,23 @@ async function main() {
         clip[i * 2] = val
         clip[i * 2 + 1] = val
       }
-      const single = await encodePcmToQuaAudio(clip, { sampleRate: sr, channels: 2, mode: 'lossless', compressionLevel })
+      const single = await encodeChecked('clip ' + idx, clip, { sampleRate: sr, channels: 2, mode: 'lossless' })
       separateSum += single.byteLength
       const wavBytes = writeFloatOrInt16Wav(Float32Array.from(clip, x => x / 32768), sr, 2, true)
       rawWavSum += wavBytes.byteLength
       bankInputs.push({ key: `voice/scene_${idx}_char_${idx % 4}.wav`, wavBytes, mode: 'lossless' })
     }
     const solidBank = await buildSolidBankFromWavs(bankInputs, undefined, compressionLevel)
+    if (baseline) {
+      const original = await baseline.buildSolidBankFromWavs(bankInputs)
+      assert.ok(solidBank.length <= original.length, 'bank grew')
+      for (const { key } of bankInputs) {
+        const reference = await baseline.decodeSolidBankTrack(original, key)
+        checkPlayback(key, reference, await baseline.decodeSolidBankTrack(solidBank, key))
+        checkPlayback(key, reference, await decodeSolidBankTrack(solidBank, key))
+        checkPlayback(key, reference, await decodeSolidBankTrack(original, key))
+      }
+    }
     const sampleTrack = await decodeSolidBankTrack(solidBank, 'voice/scene_0_char_0.wav')
     console.log(
       `12-Clip Solid Bank: Raw WAV ${rawWavSum} B -> Separate QAA ${separateSum} B (${(rawWavSum / separateSum).toFixed(2)}x) -> Solid QAAB ${solidBank.byteLength} B (${(rawWavSum / solidBank.byteLength).toFixed(2)}x, -${(((separateSum - solidBank.byteLength) / separateSum) * 100).toFixed(1)}% extra solid savings, decoded frames=${sampleTrack.totalSamples})`,
@@ -292,11 +338,10 @@ async function main() {
     const rawPcmBytes = masterFrames * 2 * 2
 
     for (const targetRatio of [12, 16, 24]) {
-      const qaaBytes = await encodePcmToQuaAudio(masterF32, {
+      const qaaBytes = await encodeChecked('VBR ' + targetRatio, masterF32, {
         sampleRate: sr,
         channels: 2,
         mode: 'lossy',
-        compressionLevel,
         targetRatio,
         precision: 'int16',
       })
@@ -343,6 +388,8 @@ async function main() {
         `  Ogg (Opus)   : ${(rawPcmBytes / opusRes.encodedSize).toFixed(2)}x (${opusRes.encodedSize} B) | 12-21.5kHz Retention: ${mOpus.hfRetentionDb >= 0 ? '+' : ''}${mOpus.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mOpus.hfLsdDb.toFixed(2)} dB | ILD err: ${mOpus.ildErrorDb.toFixed(2)} dB | IC err: ${mOpus.icError.toFixed(3)}`,
       )
     }
+    if (baseline)
+      console.log('Baseline size, PCM and cross-version playback checks passed for ' + compressionLevel)
   }
   finally {
     rmSync(dir, { recursive: true, force: true })
