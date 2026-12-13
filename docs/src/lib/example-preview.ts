@@ -1,8 +1,8 @@
 import {
   decodeQuaAudio,
   decodeSolidBankTrack,
-  parseQuaAudioPointer,
-} from '@quajs/quaaudio';
+} from '@quajs/quaaudio/decoder';
+import { parseQuaAudioPointer } from '@quajs/quaaudio/header';
 import { createAudioBufferFromDecoded } from '@quajs/quaaudio/web-audio';
 import payloads from '../../.generated/example-payloads.json';
 

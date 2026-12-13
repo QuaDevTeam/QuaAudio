@@ -25,6 +25,14 @@ export default defineConfig({
 })
 ```
 
+离线打包可将下列 `solidAudio` 变量传给上面的配置。该档位同时用于独立文件和固实分片。
+
+```ts
+import type { QuaAudioQuackOptions } from '@quajs/quaaudio/quack'
+
+const solidAudio: QuaAudioQuackOptions = { mode: 'lossless', compressionLevel: 'high' }
+```
+
 ## 音轨分流与固实分片
 
 `packAudioAssetsIntoSolidBank(assets, options)`（Quack 内置管线使用的入口）按音频时长将资源分流处理：

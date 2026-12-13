@@ -36,6 +36,8 @@ const buffer = await decodeQuaAudioToAudioBuffer(audioCtx, lossless, loadBankAss
 
 `@quajs/quaaudio` embeds its deterministic WebAssembly engine inline, so no external `.wasm` fetch configuration is needed in browsers, Node.js (`>= 20`), or Cloudflare Workers. Use `@quajs/quaaudio/header` for zero-WASM header inspection and `@quajs/quaaudio/assets` for WAV fallback resolution. See the [TypeScript & WebAudio guide](https://audio.quaengine.com/docs/en/typescript/).
 
+For playback, import `decodeQuaAudio` and `decodeSolidBankTrack` from `@quajs/quaaudio/decoder`. The `/web-audio` and `/assets` entries also use this smaller decoder. Encoding defaults to `compressionLevel: 'standard'`. Use `compressionLevel: 'high'` for offline builds, or pass `--high-compression` to the CLI. High tries extra lossless predictors and can exceed a VBR target ratio while preserving the same decoded samples.
+
 ## Encode, stream, and mount banks in Rust
 
 ```rust
@@ -90,11 +92,13 @@ Measured by `pnpm run bench` (48 kHz stereo):
 
 | Benchmark | QuaAudio | Reference comparison |
 | --- | --- | --- |
-| Lossless voice (4s, 768,044 B WAV) | 48,003 B (`16.00×`, `maxAbsDiff = 0`) | FLAC-8: 52,583 B (`14.61×`), 8.7% smaller |
-| 12-clip interleaved character bank (2,304,528 B WAV) | Solid `.qaab` 75,969 B (`30.34×`) | Separate `.qaa`: 155,028 B (`14.87×`), 51.0% smaller |
+| Synthetic voice (4s, 768,044 B WAV) | 48,010 B (`16.00×`, `maxAbsDiff = 0`) | FLAC-8: 52,583 B (`14.61×`), 8.7% smaller |
+| 12-clip interleaved character bank (2,304,528 B WAV) | Solid `.qaab` 57,535 B (`40.05×`) | Separate `.qaa`: 155,025 B (`14.87×`), 62.9% smaller |
 | Spatial VBR `12:1` (~128 kbps, 3s master) | `12.03×` (47,899 B), HF `+0.10 dB`, LSD `10.20 dB`, ILD err `0.10 dB` | HF LSD: MP3 `58.61 dB`, Vorbis `42.64 dB`, Opus `14.96 dB` |
-| Spatial VBR `16:1` (~95 kbps, 3s master) | `16.21×` (35,528 B), HF `-0.10 dB`, LSD `11.08 dB`, ILD err `0.12 dB` | HF LSD: MP3 `64.48 dB`, Vorbis `42.64 dB`, Opus `15.72 dB` |
-| Spatial VBR `24:1` (~66 kbps, 3s master) | `23.43×` (24,588 B), HF `+0.17 dB`, LSD `12.24 dB` | MP3: `-91.61 dB` brickwall (`83.20 dB` LSD) |
+| Spatial VBR `16:1` (~96 kbps, 3s master) | `16.04×` (35,913 B), HF `+0.05 dB`, LSD `10.88 dB`, ILD err `0.11 dB` | HF LSD: MP3 `64.48 dB`, Vorbis `42.64 dB`, Opus `15.72 dB` |
+| Spatial VBR `24:1` (~64 kbps, 3s master) | `24.11×` (23,890 B), HF `+0.06 dB`, LSD `11.91 dB` | MP3: `-91.61 dB` brickwall (`83.20 dB` LSD) |
+
+The bank fixture repeats four synthetic waveforms three times each. With `pnpm run bench --high-compression`, the bank takes 8,167 B and the 4s clip takes 39,927 B. Savings depend on the signal and the amount of repetition.
 
 ## CLI, develop & verify
 

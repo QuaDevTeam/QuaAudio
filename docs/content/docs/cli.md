@@ -16,10 +16,12 @@ cargo build --release --manifest-path native/Cargo.toml --bin quaaudio
 
 ## 命令速查
 
+`encode` 与 `bank` 都支持 `--high-compression`。这个离线选项会花更多时间尝试无损预测器。VBR 实际压缩比可能超过目标值，解码 PCM 与默认档一致。
+
 ```text
-quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N>] [--no-solid]
+quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N>] [--high-compression] [--no-solid]
 quaaudio decode <input.qaa> -o <output.wav>
-quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N>]
+quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N>] [--high-compression]
 quaaudio extract <input.qaab> <track_key> -o <output.wav>
 quaaudio info <input.qaa|input.qaab>
 ```

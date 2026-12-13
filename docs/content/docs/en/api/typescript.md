@@ -10,6 +10,8 @@ All signatures below correspond to `@quajs/quaaudio` `0.1.0` (`engines.node >= 2
 
 ## Root entry (`@quajs/quaaudio`)
 
+`QuaAudioEncodeOptions.compressionLevel` and `QuaAudioQuackOptions.compressionLevel` accept `'standard'` (default) or `'high'`. High tries more lossless predictors and allows smaller VBR files even when that increases the distance from the target ratio. Both levels use the same quantized VBR samples.
+
 Re-exports all symbols from `@quajs/quaaudio/header` alongside WASM-backed codecs:
 
 ### `initQuaAudioWasm` / `getQuaAudioWasmSync`
@@ -78,6 +80,7 @@ export interface SolidBankTrackWavInput {
 export async function buildSolidBankFromWavs(
   tracks: readonly SolidBankTrackWavInput[],
   solidChunkBudgetBytes?: number, // Defaults to 512 * 1024 (512 KiB)
+  compressionLevel?: QuaAudioCompressionLevel,
 ): Promise<Uint8Array>
 
 export async function decodeSolidBankTrack(
@@ -97,6 +100,10 @@ export function encodeDecodedToWav(decoded: DecodedQuaAudio): Uint8Array
 ```
 
 Serializes `DecodedQuaAudio` back to standard RIFF/WAVE (`8`/`16`/`24`-bit integer PCM or IEEE Float32).
+
+## Playback-only WASM
+
+For playback, `@quajs/quaaudio/decoder` exports `decodeQuaAudio`, `decodeSolidBankTrack`, `unmountSolidBank`, `encodeDecodedToWav` and the `DecodedQuaAudio` type. The `/web-audio` and `/assets` adapters use this decoder too.
 
 ## Zero-WASM header utilities (`@quajs/quaaudio/header`)
 

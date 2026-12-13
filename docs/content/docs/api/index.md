@@ -15,6 +15,7 @@ order: 8
 | 入口路径 | 适用环境 | 核心导出 |
 | --- | --- | --- |
 | `@quajs/quaaudio` | 浏览器 / Node / Worker | `encodeWavToQuaAudio`、`encodePcmToQuaAudio`、`decodeQuaAudio`、`decodeSolidBankTrack`、`unmountSolidBank`、`buildSolidBankFromWavs`、`encodeDecodedToWav` |
+| `@quajs/quaaudio/decoder` | 浏览器 / Node / Worker | `decodeQuaAudio`, `decodeSolidBankTrack`, `unmountSolidBank`, `encodeDecodedToWav` |
 | `@quajs/quaaudio/web-audio` | 浏览器 WebAudio | `createAudioBufferFromDecoded`、`decodeQuaAudioToAudioBuffer`、`isQuaAudioPayload` |
 | `@quajs/quaaudio/assets` | 通用 JS / 旧宿主 | `resolveQuaAudioToWavBytes` |
 | `@quajs/quaaudio/quack` | Node.js 构建管线 | `packAudioAssetsIntoSolidBank`、`QuaAudioPlugin`、`transcodeAudioBufferToQaa`、`decodeSourceAudioToWavBytes`、`formatSolidBankShardName` |

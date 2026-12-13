@@ -15,6 +15,7 @@ Jump directly to full signatures and types: [TypeScript / WASM API Reference](/d
 | Subpath | Target | Key exports |
 | --- | --- | --- |
 | `@quajs/quaaudio` | Browser / Node / Worker | `encodeWavToQuaAudio`, `encodePcmToQuaAudio`, `decodeQuaAudio`, `decodeSolidBankTrack`, `unmountSolidBank`, `buildSolidBankFromWavs`, `encodeDecodedToWav` |
+| `@quajs/quaaudio/decoder` | Browser / Node / Worker | `decodeQuaAudio`, `decodeSolidBankTrack`, `unmountSolidBank`, `encodeDecodedToWav` |
 | `@quajs/quaaudio/web-audio` | Browser WebAudio | `createAudioBufferFromDecoded`, `decodeQuaAudioToAudioBuffer`, `isQuaAudioPayload` |
 | `@quajs/quaaudio/assets` | Generic JS / legacy hosts | `resolveQuaAudioToWavBytes` |
 | `@quajs/quaaudio/quack` | Node.js build pipelines | `packAudioAssetsIntoSolidBank`, `QuaAudioPlugin`, `transcodeAudioBufferToQaa`, `decodeSourceAudioToWavBytes`, `formatSolidBankShardName` |

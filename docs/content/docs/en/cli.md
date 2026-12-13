@@ -16,10 +16,12 @@ cargo build --release --manifest-path native/Cargo.toml --bin quaaudio
 
 ## Command summary
 
+Both `encode` and `bank` accept `--high-compression`. This offline option spends more time trying lossless predictors. VBR output can exceed the requested compression ratio with identical decoded PCM to the standard level.
+
 ```text
-quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N>] [--no-solid]
+quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N>] [--high-compression] [--no-solid]
 quaaudio decode <input.qaa> -o <output.wav>
-quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N>]
+quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N>] [--high-compression]
 quaaudio extract <input.qaab> <track_key> -o <output.wav>
 quaaudio info <input.qaa|input.qaab>
 ```

@@ -23,6 +23,14 @@ export default defineConfig({
 })
 ```
 
+For offline builds, pass the following `solidAudio` variable in the same config. This applies to both standalone files and bank shards.
+
+```ts
+import type { QuaAudioQuackOptions } from '@quajs/quaaudio/quack'
+
+const solidAudio: QuaAudioQuackOptions = { mode: 'lossless', compressionLevel: 'high' }
+```
+
 ## Track routing & solid sharding
 
 `packAudioAssetsIntoSolidBank(assets, options)` splits audio assets by duration so streaming music and short voice or SFX clips use separate layouts:

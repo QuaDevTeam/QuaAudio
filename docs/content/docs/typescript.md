@@ -13,17 +13,20 @@ order: 1
 pnpm add @quajs/quaaudio
 ```
 
-包内按运行环境划分为五个 ESM 子路径：
+包内按运行环境划分为六个 ESM 入口。
 
 | 入口 | 运行环境 | 核心能力 |
 | --- | --- | --- |
 | `@quajs/quaaudio` | 浏览器 / Node / Worker | PCM/WAV 编解码、`.qaab` 固实包构建与挂载解码、Header 检查 |
+| `@quajs/quaaudio/decoder` | 浏览器 / Node / Worker | 仅解码 WASM，支持单轨和固实包回放 |
 | `@quajs/quaaudio/web-audio` | 浏览器 WebAudio | 将 `.qaa` 或 `QAAR` 指针直接解码为 32-bit float `AudioBuffer` |
 | `@quajs/quaaudio/assets` | 通用 JS / 旧宿主 | 按需将 `.qaa` 或 `QAAR` 资产还原为标准 RIFF/WAVE 字节流 |
 | `@quajs/quaaudio/quack` | Node.js 构建管线 | Quack 资产打包器 `packAudioAssetsIntoSolidBank` 与 `QuaAudioPlugin` |
 | `@quajs/quaaudio/header` | 极简 JS / QuickJS | 零 WASM、无全局构造依赖的容器魔数识别与 48 字节头部解析 |
 
 ## 编码 PCM 与 WAV
+
+离线编码时，可给 `encodePcmToQuaAudio` 或 `encodeWavToQuaAudio` 传入 `compressionLevel: 'high'`。构建固实包可用 `buildSolidBankFromWavs(tracks, undefined, 'high')` 保留默认分块预算。省略档位时使用 `'standard'`。
 
 ### 编码原始 PCM 缓冲区
 

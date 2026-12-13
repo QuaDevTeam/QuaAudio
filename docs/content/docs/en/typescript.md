@@ -13,17 +13,20 @@ order: 1
 pnpm add @quajs/quaaudio
 ```
 
-The package exports five runtime-focused ESM entry points:
+The package exports six runtime-focused ESM entry points.
 
 | Entry | Target environment | Responsibility |
 | --- | --- | --- |
 | `@quajs/quaaudio` | Browser / Node / Worker | PCM & WAV encode/decode, `.qaab` bank builder & mounted decode, header helpers |
+| `@quajs/quaaudio/decoder` | Browser / Node / Worker | Playback-only WASM for standalone tracks and mounted banks |
 | `@quajs/quaaudio/web-audio` | Browser WebAudio | Direct `AudioBuffer` decoding for standalone `.qaa` tracks and `QAAR` bank pointers |
 | `@quajs/quaaudio/assets` | Generic JS / legacy hosts | Resolve `.qaa` or `QAAR` payloads into standard RIFF/WAVE bytes on demand |
 | `@quajs/quaaudio/quack` | Node.js build pipelines | Quack bundler `packAudioAssetsIntoSolidBank` and `QuaAudioPlugin` |
 | `@quajs/quaaudio/header` | Bare JS / QuickJS realms | Zero-WASM magic checks and pure `DataView` header/pointer parsing |
 
 ## Encoding PCM and WAV
+
+Set `compressionLevel: 'high'` on `encodePcmToQuaAudio` or `encodeWavToQuaAudio` for offline encoding. Pass `'high'` as the third argument of `buildSolidBankFromWavs(tracks, undefined, 'high')` to keep the default chunk budget. The default level is `'standard'`.
 
 ### Encoding raw PCM arrays
 

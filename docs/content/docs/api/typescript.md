@@ -10,6 +10,8 @@ order: 1
 
 ## 核心入口（`@quajs/quaaudio`）
 
+`QuaAudioEncodeOptions.compressionLevel` 和 `QuaAudioQuackOptions.compressionLevel` 可选 `'standard'`（默认）或 `'high'`。高压缩档额外尝试无损预测器，允许 VBR 文件在偏离目标压缩比时继续缩小。两档使用相同的 VBR 量化结果。
+
 重导出 `@quajs/quaaudio/header` 全部符号及以下 WASM 编解码函数：
 
 ### `initQuaAudioWasm` / `getQuaAudioWasmSync`
@@ -78,6 +80,7 @@ export interface SolidBankTrackWavInput {
 export async function buildSolidBankFromWavs(
   tracks: readonly SolidBankTrackWavInput[],
   solidChunkBudgetBytes?: number, // 默认 512 * 1024 (512 KiB)
+  compressionLevel?: QuaAudioCompressionLevel,
 ): Promise<Uint8Array>
 
 export async function decodeSolidBankTrack(
@@ -97,6 +100,10 @@ export function encodeDecodedToWav(decoded: DecodedQuaAudio): Uint8Array
 ```
 
 将 `DecodedQuaAudio` 还原写入标准 RIFF/WAVE 字节缓冲区（支持 8 / 16 / 24-bit PCM 及 IEEE Float32）。
+
+## 仅回放 WASM
+
+回放入口 `@quajs/quaaudio/decoder` 导出 `decodeQuaAudio`、`decodeSolidBankTrack`、`unmountSolidBank`、`encodeDecodedToWav` 和 `DecodedQuaAudio` 类型。`/web-audio` 与 `/assets` 也使用这个解码器。
 
 ## 零 WASM 头部模块（`@quajs/quaaudio/header`）
 

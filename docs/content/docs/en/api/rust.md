@@ -19,6 +19,8 @@ pub fn decode_qaa(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError>
 
 ## Encoding & decoding (`lossless` & `lossy`)
 
+`encode_lossless_qaa_with_level`, `encode_lossy_vbr_qaa_with_level` and `build_solid_bank_with_level` take the same arguments as their original functions plus a final `CompressionLevel`. The original functions select `CompressionLevel::Standard`. Pass `CompressionLevel::High` for an extra lossless prediction pass and size-first VBR packing. The decoder API stays the same.
+
 ```rust
 pub fn encode_lossless_qaa(
     interleaved_pcm: &[i32],

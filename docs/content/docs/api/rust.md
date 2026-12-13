@@ -19,6 +19,8 @@ pub fn decode_qaa(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError>
 
 ## 编解码模块（`lossless` 与 `lossy`）
 
+`encode_lossless_qaa_with_level`、`encode_lossy_vbr_qaa_with_level` 和 `build_solid_bank_with_level` 在对应原函数的参数列表末尾增加 `CompressionLevel`。原函数默认使用 `CompressionLevel::Standard`。传入 `CompressionLevel::High` 可启用额外的无损预测搜索，并优先缩小 VBR 文件。解码接口保持不变。
+
 ```rust
 pub fn encode_lossless_qaa(
     interleaved_pcm: &[i32],

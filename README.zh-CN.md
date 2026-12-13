@@ -36,6 +36,8 @@ const buffer = await decodeQuaAudioToAudioBuffer(audioCtx, lossless, loadBankAss
 
 `@quajs/quaaudio` 将 WebAssembly 引擎内联打包在 ESM 模块内，在浏览器、Node.js（`>= 20`）和 Cloudflare Workers 中无需单独配置 `.wasm` 静态路由。`@quajs/quaaudio/header` 可在不加载 WASM 的情况下解析头部，`@quajs/quaaudio/assets` 用于按需输出标准 WAV。详见 [TypeScript 与 WebAudio 指南](https://audio.quaengine.com/docs/typescript/)。
 
+只需回放时，可从 `@quajs/quaaudio/decoder` 导入 `decodeQuaAudio` 和 `decodeSolidBankTrack`。`/web-audio` 与 `/assets` 也使用精简解码器。编码默认采用 `compressionLevel: 'standard'`。离线打包可选 `compressionLevel: 'high'` 或 CLI 参数 `--high-compression`。高压缩档会额外尝试无损预测器，VBR 实际压缩比可能超过目标，解码采样与默认档一致。
+
 ## 在 Rust 中编码、流式解码与挂载固实包
 
 ```rust
@@ -90,11 +92,13 @@ export default defineConfig({
 
 | 基准项目 | QuaAudio | 对照结果 |
 | --- | --- | --- |
-| 角色台词无损压缩（4 秒，768,044 B WAV） | 48,003 B（`16.00×`，`maxAbsDiff = 0`） | FLAC-8：52,583 B（`14.61×`），比 FLAC-8 小 8.7% |
-| 12 条交错角色台词固实包（2,304,528 B WAV） | 固实 `.qaab` 75,969 B（`30.34×`） | 独立 `.qaa` 合计：155,028 B（`14.87×`），比独立文件合计小 51.0% |
+| 合成台词无损压缩（4 秒，768,044 B WAV） | 48,010 B（`16.00×`，`maxAbsDiff = 0`） | FLAC-8：52,583 B（`14.61×`），比 FLAC-8 小 8.7% |
+| 12 条交错角色台词固实包（2,304,528 B WAV） | 固实 `.qaab` 57,535 B（`40.05×`） | 独立 `.qaa` 合计：155,025 B（`14.87×`），比独立文件合计小 62.9% |
 | 空间 VBR `12:1`（约 128 kbps，3 秒母带） | `12.03×`（47,899 B），高频保持 `+0.10 dB`，HF LSD `10.20 dB`，ILD 误差 `0.10 dB` | HF LSD：MP3 `58.61 dB`、Vorbis `42.64 dB`、Opus `14.96 dB` |
-| 空间 VBR `16:1`（约 95 kbps，3 秒母带） | `16.21×`（35,528 B），高频保持 `-0.10 dB`，HF LSD `11.08 dB`，ILD 误差 `0.12 dB` | HF LSD：MP3 `64.48 dB`、Vorbis `42.64 dB`、Opus `15.72 dB` |
-| 空间 VBR `24:1`（约 66 kbps，3 秒母带） | `23.43×`（24,588 B），高频保持 `+0.17 dB`，HF LSD `12.24 dB` | MP3：`-91.61 dB` 低通截止（`83.20 dB` LSD） |
+| 空间 VBR `16:1`（约 96 kbps，3 秒母带） | `16.04×`（35,913 B），高频保持 `+0.05 dB`，HF LSD `10.88 dB`，ILD 误差 `0.11 dB` | HF LSD：MP3 `64.48 dB`、Vorbis `42.64 dB`、Opus `15.72 dB` |
+| 空间 VBR `24:1`（约 64 kbps，3 秒母带） | `24.11×`（23,890 B），高频保持 `+0.06 dB`，HF LSD `11.91 dB` | MP3：`-91.61 dB` 低通截止（`83.20 dB` LSD） |
+
+固实包样本由 4 种合成波形各重复 3 次组成。运行 `pnpm run bench --high-compression` 时，固实包为 8,167 B，4 秒单轨为 39,927 B。实际收益取决于素材的周期性和重复程度。
 
 ## 命令行与本地验证
 
