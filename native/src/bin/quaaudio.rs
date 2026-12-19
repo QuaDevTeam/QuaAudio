@@ -31,16 +31,21 @@ fn load_audio_file(path: &Path) -> Result<WavData, QuaAudioError> {
     }
     if is_qaa(&bytes) {
         let dec = decode_qaa(&bytes)?;
-        let pcm_i32 = dec.pcm_i32.unwrap_or_else(|| {
-            dec.pcm_f32
-                .iter()
-                .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i32)
-                .collect()
-        });
+        // Lossy sources have no exact integers: hand over 16-bit PCM labelled as such.
+        let (precision, pcm_i32) = match dec.pcm_i32 {
+            Some(ints) => (dec.precision, ints),
+            None => (
+                SamplePrecision::Int16,
+                dec.pcm_f32
+                    .iter()
+                    .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i32)
+                    .collect(),
+            ),
+        };
         return Ok(WavData {
             sample_rate: dec.sample_rate,
             channels: dec.channels,
-            precision: dec.precision,
+            precision,
             pcm_i32,
             pcm_f32: dec.pcm_f32,
         });
@@ -164,16 +169,11 @@ fn run() -> Result<(), String> {
                     level,
                 )
             } else {
-                let prec = if wav.precision == SamplePrecision::Float32 {
-                    SamplePrecision::Int24
-                } else {
-                    wav.precision
-                };
                 encode_lossless_qaa_with_level(
                     &wav.pcm_i32,
                     wav.channels,
                     wav.sample_rate,
-                    prec,
+                    wav.precision,
                     solid,
                     level,
                 )
@@ -194,7 +194,7 @@ fn run() -> Result<(), String> {
                 if lossy {
                     format!("Lossy VBR target {ratio:.2}x")
                 } else {
-                    "Spectral Lossless".to_string()
+                    "Lossless".to_string()
                 },
                 raw_pcm_bytes,
                 encoded.len(),
@@ -308,17 +308,11 @@ fn run() -> Result<(), String> {
                 total_pcm_bytes += (wav.pcm_f32.len() / wav.channels as usize)
                     * (wav.channels as usize)
                     * wav.precision.bytes_per_sample();
-                let prec =
-                    if mode == CodecMode::Lossless && wav.precision == SamplePrecision::Float32 {
-                        SamplePrecision::Int24
-                    } else {
-                        wav.precision
-                    };
                 inputs.push(BankTrackInput {
                     key,
                     sample_rate: wav.sample_rate,
                     channels: wav.channels,
-                    precision: prec,
+                    precision: wav.precision,
                     mode,
                     pcm_i32: wav.pcm_i32,
                     pcm_f32: wav.pcm_f32,

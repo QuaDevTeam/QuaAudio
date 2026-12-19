@@ -1,6 +1,12 @@
-//! Cleanroom Reversible Spectral Lossless Codec V2 (`CodecMode::Lossless`, default mode).
+//! Lossless codec (`CodecMode::Lossless`, default mode): container, cluster dispatch and the
+//! version-1 reversible spectral cluster coder.
 //!
-//! Key compression mechanisms:
+//! Format version 2 codes clusters with the time-domain coder in `lossless_td`
+//! (`CLUSTER_FLAG_TD`), which handles every precision (8/16/24/32-bit integers and bit-exact
+//! `Float32`). The spectral coder below still decodes version-1 files, competes per cluster
+//! for 8..24-bit PCM at `CompressionLevel::High`, and drives the pooled `High` bank trial.
+//!
+//! Spectral coder mechanisms:
 //! 1. Exact leading & trailing digital silence trimming (`leading_silent_samples`, `trailing_silent_samples`).
 //! 2. Per-cluster blank-cluster & constant-channel skipping, wasted-LSB shift stripping, and
 //!    reversible Mid/Side integer lifting (`S = L - R`, `M = R + (S >> 1)`) with 1-bit Side-channel elision.
@@ -36,6 +42,7 @@ use crate::format::{
     BitWriter, ClusterEntry, CodecMode, QaaHeader, QuaAudioError, SamplePrecision,
     DEFAULT_CLUSTER_FRAMES, FORMAT_VERSION, FRAME_SAMPLES, SHORT_BLOCKS_PER_FRAME, SHORT_SAMPLES,
 };
+use crate::lossless_td::{self, CLUSTER_FLAG_TD};
 use crate::parallel::{par_collect, par_for, par_join3};
 use crate::simd::{
     ar2_l1_norm_q7_simd, autocorr_lpc8_f64, band_ar2_stats_f64_simd, deinterleave_stereo_i32,
@@ -162,18 +169,88 @@ pub fn encode_lossless_qaa_with_level(
         audio_crc32,
     };
 
-    let num_clusters = if active_len == 0 {
-        0
-    } else {
-        (active_len + cluster_samples - 1) / cluster_samples
-    };
-
+    let num_clusters = active_len.div_ceil(cluster_samples);
     let active_pcm = &interleaved_pcm[lead * ch..(lead + active_len) * ch];
+    let mut payloads: Vec<(u32, Vec<u8>)> = par_collect(num_clusters, |c_idx| {
+        let s_off = c_idx * cluster_samples;
+        let s_cnt = (active_len - s_off).min(cluster_samples);
+        let slice = &active_pcm[s_off * ch..(s_off + s_cnt) * ch];
+        if slice.iter().all(|&v| v == 0) {
+            (CLUSTER_FLAG_ALL_ZERO, Vec::new())
+        } else {
+            (
+                CLUSTER_FLAG_TD,
+                lossless_td::encode_cluster(slice, ch, s_cnt, precision, sample_rate, level),
+            )
+        }
+    });
+    if legacy_competes(precision, level) {
+        let legacy = legacy_cluster_payloads(
+            active_pcm,
+            ch,
+            active_len,
+            cluster_samples,
+            solid_clusters,
+            level,
+        );
+        for (cur, alt) in payloads.iter_mut().zip(legacy) {
+            if cur.0 & CLUSTER_FLAG_ALL_ZERO == 0 && alt.1.len() < cur.1.len() {
+                *cur = alt;
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(num_clusters);
+    for (c_idx, (flags, payload)) in payloads.iter().enumerate() {
+        let s_off = c_idx * cluster_samples;
+        entries.push(ClusterEntry {
+            sample_offset: (lead + s_off) as u64,
+            sample_count: (active_len - s_off).min(cluster_samples) as u32,
+            compressed_size: payload.len() as u32,
+            flags: *flags,
+        });
+    }
+
+    let mut out = Vec::new();
+    header.encode(&mut out);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in &entries {
+        out.extend_from_slice(&e.sample_offset.to_le_bytes());
+        out.extend_from_slice(&e.sample_count.to_le_bytes());
+        out.extend_from_slice(&e.compressed_size.to_le_bytes());
+        out.extend_from_slice(&e.flags.to_le_bytes());
+    }
+    for (_, p) in &payloads {
+        out.extend_from_slice(p);
+    }
+    Ok(out)
+}
+
+/// Whether the version-1 spectral/LPC-8 cluster coder is tried next to the time-domain coder.
+/// It only handles `Int8`..`Int24` and is kept as an extra candidate for `High`.
+fn legacy_competes(precision: SamplePrecision, level: CompressionLevel) -> bool {
+    level == CompressionLevel::High
+        && matches!(
+            precision,
+            SamplePrecision::Int8 | SamplePrecision::Int16 | SamplePrecision::Int24
+        )
+}
+
+/// Version-1 cluster payloads (`IntMDCT` spectral, pre-emphasised spectral, LPC-8), returned
+/// as `(flags, payload)` per cluster.
+fn legacy_cluster_payloads(
+    active_pcm: &[i32],
+    ch: usize,
+    active_len: usize,
+    cluster_samples: usize,
+    solid_clusters: bool,
+    level: CompressionLevel,
+) -> Vec<(u32, Vec<u8>)> {
+    let num_clusters = active_len.div_ceil(cluster_samples);
     let window = if solid_clusters { 262_144 } else { 4096 };
 
     // 1. Deinterleave & M/S lift every cluster into prepared channel buffers (fast, parallel over clusters)
     struct PrepCluster {
-        s_off: usize,
         s_cnt: usize,
         flags: u32,
         chans: Vec<PreparedChannel>,
@@ -189,7 +266,6 @@ pub fn encode_lossless_qaa_with_level(
             .map(|c| prepare_channel_work(&c))
             .collect();
         PrepCluster {
-            s_off,
             s_cnt,
             flags,
             chans,
@@ -370,29 +446,11 @@ pub fn encode_lossless_qaa_with_level(
     } else {
         (0..num_clusters).map(pack).collect()
     };
-    let mut entries = Vec::with_capacity(num_clusters);
-    for (pc, payload) in prep_clusters.iter().zip(&payloads) {
-        entries.push(ClusterEntry {
-            sample_offset: (lead + pc.s_off) as u64,
-            sample_count: pc.s_cnt as u32,
-            compressed_size: payload.len() as u32,
-            flags: pc.flags,
-        });
-    }
-
-    let mut out = Vec::new();
-    header.encode(&mut out);
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in &entries {
-        out.extend_from_slice(&e.sample_offset.to_le_bytes());
-        out.extend_from_slice(&e.sample_count.to_le_bytes());
-        out.extend_from_slice(&e.compressed_size.to_le_bytes());
-        out.extend_from_slice(&e.flags.to_le_bytes());
-    }
-    for p in &payloads {
-        out.extend_from_slice(p);
-    }
-    Ok(out)
+    prep_clusters
+        .iter()
+        .zip(payloads)
+        .map(|(pc, p)| (pc.flags, p))
+        .collect()
 }
 
 fn prepare_cluster_channels(
@@ -605,6 +663,35 @@ pub(crate) fn pooled_cluster(pcm: &[i32], ch: usize, n: usize) -> LosslessCluste
     let (flags, channels) = prepare_cluster_channels(pcm, ch, n);
     let preps: Vec<_> = channels.iter().map(|c| prepare_channel_work(c)).collect();
     pooled_parts(flags, &preps)
+}
+
+/// Time-domain cluster for `.qaab` banks: the whole payload travels in `rem`.
+pub(crate) fn encode_td_cluster_parts(
+    interleaved_slice: &[i32],
+    ch: usize,
+    sample_count: usize,
+    precision: SamplePrecision,
+    sample_rate: u32,
+    level: CompressionLevel,
+) -> LosslessClusterParts {
+    if interleaved_slice.iter().all(|&v| v == 0) {
+        return LosslessClusterParts {
+            flags: CLUSTER_FLAG_ALL_ZERO,
+            ..Default::default()
+        };
+    }
+    LosslessClusterParts {
+        flags: CLUSTER_FLAG_TD,
+        rem: lossless_td::encode_cluster(
+            interleaved_slice,
+            ch,
+            sample_count,
+            precision,
+            sample_rate,
+            level,
+        ),
+        ..Default::default()
+    }
 }
 
 /// Encode a single cluster into separated `(meta, quot, micro, rem)` sub-streams so `.qaab`
@@ -1726,6 +1813,9 @@ pub fn decode_lossless_qaa(bytes: &[u8], header: &QaaHeader) -> Result<Vec<i32>,
             header.audio_crc32, actual_crc
         )));
     }
+    if header.precision == SamplePrecision::Float32 && header.version < FORMAT_VERSION {
+        crate::legacy_float_ints_to_bits(&mut out_pcm);
+    }
 
     Ok(out_pcm)
 }
@@ -1744,6 +1834,9 @@ pub(crate) fn decode_lossless_cluster_from_parts(
     if (flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
         dst_interleaved.fill(0);
         return Ok(());
+    }
+    if (flags & CLUSTER_FLAG_TD) != 0 {
+        return lossless_td::decode_cluster(rem_bytes, ch, sample_count, dst_interleaved);
     }
 
     let mut mpos = 0usize;
@@ -1797,6 +1890,9 @@ pub(crate) fn decode_lossless_cluster(
     if (flags & CLUSTER_FLAG_ALL_ZERO) != 0 {
         dst_interleaved.fill(0);
         return Ok(());
+    }
+    if (flags & CLUSTER_FLAG_TD) != 0 {
+        return lossless_td::decode_cluster(payload, ch, sample_count, dst_interleaved);
     }
     let mut p = 0usize;
     let comp_len = read_varint(payload, &mut p)? as usize;

@@ -287,19 +287,22 @@ impl QaaStreamDecoder {
             s_cnt,
             &mut self.scratch_i32[..needed],
         )?;
-        let scale = match self.header.precision {
-            crate::format::SamplePrecision::Int8 => 1.0 / 128.0,
-            crate::format::SamplePrecision::Int16 => 1.0 / 32768.0,
-            crate::format::SamplePrecision::Int24 | crate::format::SamplePrecision::Float32 => {
-                1.0 / 8_388_608.0
-            }
-        };
         self.cluster_pcm_f32.resize(needed, 0.0);
-        crate::simd::pcm_i32_to_f32_into(
-            &self.scratch_i32[..needed],
-            scale,
-            &mut self.cluster_pcm_f32[..needed],
-        );
+        if self.header.precision == crate::format::SamplePrecision::Float32
+            && self.header.version < crate::format::FORMAT_VERSION
+        {
+            crate::simd::pcm_i32_to_f32_into(
+                &self.scratch_i32[..needed],
+                1.0 / 8_388_608.0,
+                &mut self.cluster_pcm_f32[..needed],
+            );
+        } else {
+            crate::pcm_i32_to_f32_into(
+                &self.scratch_i32[..needed],
+                self.header.precision,
+                &mut self.cluster_pcm_f32[..needed],
+            );
+        }
         self.cluster_sample_start = entry.sample_offset;
         self.cluster_sample_len = s_cnt;
         self.decoded_cluster_idx = Some(c_idx);

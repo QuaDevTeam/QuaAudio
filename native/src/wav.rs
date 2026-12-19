@@ -62,11 +62,9 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavData, QuaAudioError> {
         )));
     }
 
-    let eff_bits = if valid_bits > 0 && valid_bits <= bits_per_sample {
-        valid_bits
-    } else {
-        bits_per_sample
-    };
+    // `valid_bits` (WAVE_FORMAT_EXTENSIBLE) needs no special handling: padded low bits are
+    // zero and the lossless coder strips them as wasted bits.
+    let _ = valid_bits;
 
     match (fmt_tag, bits_per_sample) {
         (1, 8) => {
@@ -121,39 +119,37 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavData, QuaAudioError> {
             })
         }
         (1, 32) => {
-            // Scale 32-bit int down to 24-bit integer precision (144 dB) if eff_bits > 24,
-            // or exact shift if 24-in-32 container
             let n = raw.len() / 4;
-            let shift = if eff_bits == 24 { 8 } else { 8 };
             let mut pcm_i32 = Vec::with_capacity(n);
             let mut pcm_f32 = Vec::with_capacity(n);
             for chunk in raw.chunks_exact(4) {
                 let s32 = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let s24 = s32 >> shift;
-                pcm_i32.push(s24);
-                pcm_f32.push((s32 as f64 / 2_147_483_648.0).clamp(-1.0, 1.0) as f32);
+                pcm_i32.push(s32);
+                pcm_f32.push((s32 as f64 / 2_147_483_648.0) as f32);
             }
             Ok(WavData {
                 sample_rate,
                 channels: channels as u8,
-                precision: SamplePrecision::Int24,
+                precision: SamplePrecision::Int32,
                 pcm_i32,
                 pcm_f32,
             })
         }
         (3, 32) => {
+            // `pcm_i32` keeps the exact IEEE-754 bit patterns for lossless coding; `pcm_f32`
+            // is the cleaned signal for lossy coding.
             let n = raw.len() / 4;
             let mut pcm_i32 = Vec::with_capacity(n);
             let mut pcm_f32 = Vec::with_capacity(n);
             for chunk in raw.chunks_exact(4) {
-                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let clean = if v.is_finite() {
+                let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let v = f32::from_bits(bits);
+                pcm_i32.push(bits as i32);
+                pcm_f32.push(if v.is_finite() {
                     v.clamp(-1.0, 1.0)
                 } else {
                     0.0
-                };
-                pcm_f32.push(clean);
-                pcm_i32.push((clean * 8_388_607.0).round() as i32);
+                });
             }
             Ok(WavData {
                 sample_rate,
@@ -169,7 +165,10 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavData, QuaAudioError> {
     }
 }
 
-/// Write exact integer WAV (`Int8`, `Int16`, `Int24`) or IEEE Float32 WAV (`Float32`).
+/// Write exact integer WAV (`Int8`, `Int16`, `Int24`, `Int32`) or IEEE Float32 WAV (`Float32`).
+///
+/// With `pcm_i32` present (lossless decode) the samples are written bit-exactly; `Float32`
+/// buffers then hold IEEE-754 bit patterns.
 pub fn write_wav_exact(
     sample_rate: u32,
     channels: u8,
@@ -206,7 +205,23 @@ pub fn write_wav_exact(
             }
             out
         }
-        (SamplePrecision::Float32, _) => {
+        (SamplePrecision::Int32, Some(ints)) => {
+            let data_len = (ints.len() * 4) as u32;
+            let mut out = make_wav_header(1, ch, sample_rate, 32, data_len);
+            for &s in ints {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out
+        }
+        (SamplePrecision::Float32, Some(bits)) => {
+            let data_len = (bits.len() * 4) as u32;
+            let mut out = make_wav_header(3, ch, sample_rate, 32, data_len);
+            for &b in bits {
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            out
+        }
+        (SamplePrecision::Float32, None) => {
             let data_len = (pcm_f32.len() * 4) as u32;
             let mut out = make_wav_header(3, ch, sample_rate, 32, data_len);
             for &v in pcm_f32 {
@@ -216,7 +231,7 @@ pub fn write_wav_exact(
         }
         (_, None) => {
             // Lossy decode requested integer precision WAV output (default 16-bit or 24-bit)
-            if precision == SamplePrecision::Int24 {
+            if matches!(precision, SamplePrecision::Int24 | SamplePrecision::Int32) {
                 let data_len = (pcm_f32.len() * 3) as u32;
                 let mut out = make_wav_header(1, ch, sample_rate, 24, data_len);
                 for &v in pcm_f32 {

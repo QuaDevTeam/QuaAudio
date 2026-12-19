@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import * as playback from '../src/decoder.js'
 import {
   buildSolidBankFromWavs,
+  createQuaAudioPointer,
   decodeQuaAudio,
   decodeSolidBankTrack,
   encodeDecodedToWav,
@@ -61,6 +62,90 @@ describe('encoder compression levels and playback-only WASM', () => {
     await expect(encodeWavToQuaAudio(wav(pcm), {
       compressionLevel: 'typo' as 'standard',
     })).rejects.toThrow(/compression level/)
+  })
+
+  it('round-trips float32 and int32 PCM bit-exactly through QAA and WAV', async () => {
+    const n = 30000
+    const floats = new Float32Array(n * 2)
+    for (let i = 0; i < n; i++) {
+      const v = 0.6 * Math.sin(i * 0.031) + 0.2 * Math.sin(i * 0.37 + 1)
+      floats[2 * i] = v
+      floats[2 * i + 1] = v * 0.5 + 1e-7 * Math.sin(i)
+    }
+    const bits = new Int32Array(floats.buffer)
+    floats[10] = -0
+    floats[11] = Number.POSITIVE_INFINITY
+    floats[12] = Number.NEGATIVE_INFINITY
+    floats[13] = 1.5e-42 // denormal
+    floats[14] = 3.5 // beyond [-1, 1]
+    bits[15] = 0x7FC00123 // NaN with payload
+    const stereo = { sampleRate: 44100, channels: 2 }
+    const qaa = await encodePcmToQuaAudio(floats, stereo)
+    const header = inspectQuaAudio(qaa)
+    expect(header.precision).toBe('float32')
+    expect(header.version).toBe(2)
+    expect(qaa.length).toBeLessThan(floats.byteLength / 2)
+    const decoded = await playback.decodeQuaAudio(qaa)
+    expect(decoded.precision).toBe('float32')
+    sameBytes(decoded.exactPcmI32!, bits)
+    expect(Object.is(decoded.interleavedF32[10], -0)).toBe(true)
+    const wavBytes = encodeDecodedToWav(decoded)
+    sameBytes(wavBytes.subarray(44), floats)
+    sameBytes(await encodeWavToQuaAudio(wavBytes), qaa)
+
+    const ints = Int32Array.from({ length: n }, (_, i) =>
+      Math.round(Math.sin(i * 0.05) * 2e9) + (i % 7) - 3)
+    const qaa32 = await encodePcmToQuaAudio(ints, { ...format, precision: 'int32' })
+    expect(inspectQuaAudio(qaa32).precision).toBe('int32')
+    const dec32 = await decodeQuaAudio(qaa32)
+    sameBytes(dec32.exactPcmI32!, ints)
+    const wav32 = encodeDecodedToWav(dec32)
+    expect(new DataView(wav32.buffer).getUint16(34, true)).toBe(32)
+    sameBytes(wav32.subarray(44), ints)
+    sameBytes(await encodeWavToQuaAudio(wav32), qaa32)
+
+    const pointer = { bankPath: 'b.qaab', trackKey: 'k', sampleRate: 48000, channels: 1, totalSamples: n }
+    expect(parseQuaAudioPointer(createQuaAudioPointer({ ...pointer, precision: 'int32' })).precision).toBe('int32')
+    expect(createQuaAudioPointer({ ...pointer, precision: 'int16' })[4]).toBe(1)
+
+    // Verify zero-copy planar & streaming decoders on v2 lossless float32/int32 and raw-only TD banks.
+    await playback.decodeQuaAudioPlanarToConsumer(qaa, view => {
+      expect(view.channels).toBe(2)
+      expect(view.totalSamples).toBe(n)
+      sameBytes(view.getChannelView(0), decoded.channelData[0]!)
+      sameBytes(view.getChannelView(1), decoded.channelData[1]!)
+    })
+    const stream = await playback.openQuaAudioStream(qaa)
+    try {
+      stream.readPlanarFramesToConsumer(64, (frames, getChannelView) => {
+        expect(frames).toBe(64)
+        sameBytes(getChannelView(0), decoded.channelData[0]!.subarray(0, 64))
+        sameBytes(getChannelView(1), decoded.channelData[1]!.subarray(0, 64))
+      })
+    }
+    finally {
+      stream.close()
+    }
+    const bank = await buildSolidBankFromWavs([
+      { key: 'f32', wavBytes },
+      { key: 'i32', wavBytes: wav32 },
+    ])
+    try {
+      await playback.decodeSolidBankTrackPlanarToConsumer(bank, 'f32', view => {
+        expect(view.channels).toBe(2)
+        expect(view.totalSamples).toBe(n)
+        sameBytes(view.getChannelView(0), decoded.channelData[0]!)
+        sameBytes(view.getChannelView(1), decoded.channelData[1]!)
+      })
+      await playback.decodeSolidBankTrackPlanarToConsumer(bank, 'i32', view => {
+        expect(view.channels).toBe(1)
+        expect(view.totalSamples).toBe(n)
+        sameBytes(view.getChannelView(0), dec32.channelData[0]!)
+      })
+    }
+    finally {
+      await playback.unmountSolidBank(bank)
+    }
   })
 
   it('preserves VBR float bits for both window sizes and all benchmark ratios', async () => {

@@ -9,11 +9,17 @@ export interface DecodedQuaAudio {
   durationSeconds: number
   mode: QuaAudioMode
   precision: QuaAudioSamplePrecision
-  /** Interleaved normalized Float32 PCM (`length === totalSamples * channels`). */
+  /**
+   * Interleaved Float32 PCM (`length === totalSamples * channels`), normalized to `[-1, 1)`
+   * for integer precisions and holding the exact stored values for lossless `'float32'`.
+   */
   interleavedF32: Float32Array
   /** Planar per-channel Float32 PCM suitable for WebAudio `AudioBuffer.copyToChannel`. */
   channelData: Float32Array[]
-  /** Exact integer samples when decoded from `'lossless'` mode. */
+  /**
+   * Exact samples when decoded from `'lossless'` mode: integers of the stored bit depth, or the
+   * IEEE-754 bit patterns for `'float32'` (bit-exact even for NaN payloads).
+   */
   exactPcmI32?: Int32Array
 }
 
@@ -187,13 +193,18 @@ export async function unmountSolidBank(bankBytes: Uint8Array): Promise<void> {
 }
 
 /**
- * Serialize decoded QuaAudio back to a standard RIFF/WAVE byte buffer (16/24-bit int or 32-bit float).
+ * Serialize decoded QuaAudio back to a standard RIFF/WAVE byte buffer (8/16/24/32-bit int or
+ * 32-bit float). Lossless audio is written in its original sample format bit-exactly; lossy
+ * `'int32'` audio is written as 24-bit PCM.
  */
 export function encodeDecodedToWav(decoded: DecodedQuaAudio): Uint8Array {
   const { sampleRate, channels, totalSamples, precision, exactPcmI32, interleavedF32 } = decoded
-  const bitsPerSample = precision === 'int8' ? 8 : precision === 'int24' ? 24 : precision === 'float32' ? 32 : 16
-  const fmtTag = precision === 'float32' && !exactPcmI32 ? 3 : 1
-  const outBits = fmtTag === 3 ? 32 : bitsPerSample === 32 ? 24 : bitsPerSample
+  const fmtTag = precision === 'float32' ? 3 : 1
+  const outBits = precision === 'int8'
+    ? 8
+    : precision === 'int16'
+      ? 16
+      : precision === 'int24' || (precision === 'int32' && !exactPcmI32) ? 24 : 32
   const bytesPerSample = outBits / 8
   const sampleValues = totalSamples * channels
   const dataLen = sampleValues * bytesPerSample
@@ -216,9 +227,22 @@ export function encodeDecodedToWav(decoded: DecodedQuaAudio): Uint8Array {
   view.setUint32(40, dataLen, true)
 
   let p = 44
-  if (fmtTag === 3) {
+  if (outBits === 32 && exactPcmI32) {
+    // Exact 32-bit integers or IEEE-754 bit patterns.
+    for (let i = 0; i < sampleValues; i++) {
+      view.setInt32(p, exactPcmI32[i]!, true)
+      p += 4
+    }
+  }
+  else if (fmtTag === 3) {
     for (let i = 0; i < sampleValues; i++) {
       view.setFloat32(p, interleavedF32[i]!, true)
+      p += 4
+    }
+  }
+  else if (outBits === 32) {
+    for (let i = 0; i < sampleValues; i++) {
+      view.setInt32(p, Math.round(Math.max(-1, Math.min(1, interleavedF32[i]!)) * 2147483647), true)
       p += 4
     }
   }

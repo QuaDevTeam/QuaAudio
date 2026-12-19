@@ -29,9 +29,9 @@ use crate::entropy::lz_solid::{
 };
 use crate::entropy::rans::{emit_residual_band_subhdr, read_residual_band_subhdr};
 use crate::format::{
-    crc32, read_varint, write_varint, zigzag_decode, zigzag_encode, BitReader, BitWriter,
-    ClusterEntry, CodecMode, QaaHeader, QuaAudioError, SamplePrecision, DEFAULT_CLUSTER_FRAMES,
-    FORMAT_VERSION, FRAME_SAMPLES, SHORT_BLOCKS_PER_FRAME, SHORT_SAMPLES,
+    crc32, read_varint, required_version, write_varint, zigzag_decode, zigzag_encode, BitReader,
+    BitWriter, ClusterEntry, CodecMode, QaaHeader, QuaAudioError, SamplePrecision,
+    DEFAULT_CLUSTER_FRAMES, FRAME_SAMPLES, SHORT_BLOCKS_PER_FRAME, SHORT_SAMPLES,
 };
 use crate::parallel::par_collect;
 use crate::simd::{
@@ -1081,7 +1081,7 @@ pub fn encode_lossy_vbr_qaa_with_level(
 
     let payload_crc = crc32(&payload_concat);
     let header = QaaHeader {
-        version: FORMAT_VERSION,
+        version: required_version(false, precision),
         mode: CodecMode::LossyVbr {
             target_ratio_x100: (ratio * 100.0).round() as u32,
         },

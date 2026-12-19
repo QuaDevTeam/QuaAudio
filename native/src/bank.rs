@@ -16,12 +16,12 @@ use crate::dsp::psycho::{quantize_band_rms, LONG_BAND_EDGES, NUM_BANDS, NUM_SHOR
 use crate::dsp::transform::{float_mdct_frame, WindowShape};
 use crate::entropy::lz_solid::{smaller_literal_block, solid_compress, solid_decompress};
 use crate::format::{
-    crc32, crc32_i32_samples, read_varint, write_varint, CodecMode, QaarPointer, QuaAudioError,
-    SamplePrecision, DEFAULT_CLUSTER_FRAMES, FORMAT_VERSION, FRAME_SAMPLES, QAAB_MAGIC,
-    SHORT_BLOCKS_PER_FRAME,
+    crc32, crc32_i32_samples, is_supported_version, read_varint, required_version, write_varint,
+    CodecMode, QaarPointer, QuaAudioError, SamplePrecision, DEFAULT_CLUSTER_FRAMES, FORMAT_VERSION,
+    FRAME_SAMPLES, LEGACY_FORMAT_VERSION, QAAB_MAGIC, SHORT_BLOCKS_PER_FRAME,
 };
 use crate::lossless::{
-    decode_lossless_cluster_from_parts, encode_lossless_cluster_parts, pooled_cluster,
+    decode_lossless_cluster_from_parts, encode_td_cluster_parts, pooled_cluster,
 };
 use crate::lossy::{
     analyze_lossy_track, decode_lossy_cluster_from_parts, pack_prepared_lossy_cluster,
@@ -161,10 +161,19 @@ fn compute_track_fingerprint(
         trail += 1;
     }
     let active = total_samples - lead - trail;
-    let inv_scale = match track.precision {
-        SamplePrecision::Int8 => 1.0 / 128.0f32,
-        SamplePrecision::Int16 => 1.0 / 32768.0f32,
-        SamplePrecision::Int24 | SamplePrecision::Float32 => 1.0 / 8_388_608.0f32,
+    let precision = track.precision;
+    let inv_scale = crate::int_pcm_scale(precision);
+    let sample_f32 = |v: i32| -> f32 {
+        if precision == SamplePrecision::Float32 {
+            let f = f32::from_bits(v as u32);
+            if f.is_finite() {
+                f
+            } else {
+                0.0
+            }
+        } else {
+            v as f32 * inv_scale
+        }
     };
 
     let win_len = 2 * FRAME_SAMPLES;
@@ -187,7 +196,7 @@ fn compute_track_fingerprint(
         let take = (total_samples - off).min(win_len);
         win.fill(0.0);
         for i in 0..take {
-            win[i] = (track.pcm_i32[(off + i) * ch] as f32) * inv_scale;
+            win[i] = sample_f32(track.pcm_i32[(off + i) * ch]);
         }
         float_mdct_frame(&win, WindowShape::Long, &mut spec);
         for b in 0..NUM_BANDS {
@@ -471,15 +480,26 @@ pub fn build_solid_bank_with_level(
                 let mut c_rem = Vec::with_capacity(num_clusters);
 
                 let active_pcm = &t.pcm_i32[lead * ch..(lead + active_len) * ch];
-                for c_idx in 0..num_clusters {
+                // The offline (`High`) trial re-codes 8..24-bit tracks with the version-1
+                // pooled spectral coder; every other case uses the time-domain coder.
+                let legacy = pooled
+                    && matches!(
+                        t.precision,
+                        SamplePrecision::Int8 | SamplePrecision::Int16 | SamplePrecision::Int24
+                    );
+                let all_parts: Vec<_> = par_collect(num_clusters, |c_idx| {
                     let s_off = c_idx * cluster_samples;
                     let s_cnt = (active_len - s_off).min(cluster_samples);
-                    let encode = if pooled {
-                        pooled_cluster
+                    let pcm = &active_pcm[s_off * ch..(s_off + s_cnt) * ch];
+                    if legacy {
+                        pooled_cluster(pcm, ch, s_cnt)
                     } else {
-                        encode_lossless_cluster_parts
-                    };
-                    let parts = encode(&active_pcm[s_off * ch..(s_off + s_cnt) * ch], ch, s_cnt);
+                        encode_td_cluster_parts(pcm, ch, s_cnt, t.precision, t.sample_rate, level)
+                    }
+                });
+                for (c_idx, parts) in all_parts.into_iter().enumerate() {
+                    let s_off = c_idx * cluster_samples;
+                    let s_cnt = (active_len - s_off).min(cluster_samples);
                     c_flags.push(parts.flags);
                     c_counts.push(s_cnt as u32);
                     c_s0.push(parts.meta);
@@ -588,8 +608,17 @@ pub fn build_solid_bank_with_level(
         }
     }
     if level == CompressionLevel::High {
+        // Only 8..24-bit lossless tracks change in the pooled trial; the rest keep their
+        // time-domain clusters from the first pass.
         let lossless: Vec<_> = (0..unique.len())
-            .filter(|&slot| tracks[unique[slot]].mode == CodecMode::Lossless)
+            .filter(|&slot| {
+                let t = &tracks[unique[slot]];
+                t.mode == CodecMode::Lossless
+                    && matches!(
+                        t.precision,
+                        SamplePrecision::Int8 | SamplePrecision::Int16 | SamplePrecision::Int24
+                    )
+            })
             .collect();
         let trials = par_collect(lossless.len(), |i| prepare(unique[lossless[i]], true));
         for (slot, trial) in lossless.into_iter().zip(trials) {
@@ -770,7 +799,14 @@ fn pack_bank(
 
     let mut out = Vec::new();
     out.extend_from_slice(&QAAB_MAGIC);
-    out.push(FORMAT_VERSION);
+    // Banks holding lossless tracks (time-domain clusters) or 32-bit integer tracks need
+    // version 2; lossy-only banks stay readable by version-1 decoders.
+    let version = prepared
+        .iter()
+        .map(|p| required_version(p.meta.mode == CodecMode::Lossless, p.meta.precision))
+        .max()
+        .unwrap_or(LEGACY_FORMAT_VERSION);
+    out.push(version);
     let has_cb = codebook.is_some();
     out.push(if has_cb { 1 } else { 0 });
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -802,7 +838,7 @@ fn pack_bank(
             CodecMode::Lossless => (0u8, 0u32),
             CodecMode::LossyVbr { target_ratio_x100 } => (1u8, target_ratio_x100),
         };
-        dir.push(mode_flag | ((tr.meta.precision as u8 & 0x03) << 2));
+        dir.push(mode_flag | ((tr.meta.precision as u8 & 0x07) << 2));
         dir.push(tr.meta.channels);
         write_varint(&mut dir, tr.meta.sample_rate as u64);
         write_varint(&mut dir, tr.meta.total_samples);
@@ -850,20 +886,18 @@ type ClusterSpan = (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
 type ChunkSpanRanges = ([usize; 2], [usize; 2], [usize; 2], [usize; 2]);
 type DecompressedChunk = (Vec<u8>, Vec<u8>, Vec<u8>);
 
-fn parse_solid_bank_ranges(
-    bytes: &[u8],
-) -> Result<
-    (
-        Option<[[u8; NUM_BANDS]; 256]>,
-        Vec<ChunkSpanRanges>,
-        Vec<(BankTrackMeta, Vec<ClusterSpan>)>,
-    ),
-    QuaAudioError,
-> {
+type ParsedBank = (
+    Option<[[u8; NUM_BANDS]; 256]>,
+    Vec<ChunkSpanRanges>,
+    Vec<(BankTrackMeta, Vec<ClusterSpan>)>,
+    u8,
+);
+
+fn parse_solid_bank_ranges(bytes: &[u8]) -> Result<ParsedBank, QuaAudioError> {
     if bytes.len() < 12 || bytes[0..4] != QAAB_MAGIC {
         return Err(QuaAudioError::InvalidFormat("bad QAAB magic".into()));
     }
-    if bytes[4] != FORMAT_VERSION {
+    if !is_supported_version(bytes[4]) {
         return Err(QuaAudioError::Unsupported(format!(
             "unsupported QAAB version {}",
             bytes[4]
@@ -940,7 +974,7 @@ fn parse_solid_bank_ranges(
         let mf = dir[dp];
         let channels = dir[dp + 1];
         dp += 2;
-        let precision = SamplePrecision::from_u8((mf >> 2) & 0x03)?;
+        let precision = SamplePrecision::from_u8((mf >> 2) & 0x07)?;
         let sample_rate = read_varint(&dir, &mut dp)? as u32;
         let total_samples = read_varint(&dir, &mut dp)?;
         let leading_silent_samples = read_varint(&dir, &mut dp)?;
@@ -1015,7 +1049,7 @@ fn parse_solid_bank_ranges(
         chunk_ranges.push((r0, r1, r2, r3));
     }
 
-    Ok((codebook, chunk_ranges, tracks))
+    Ok((codebook, chunk_ranges, tracks, bytes[4]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1025,14 +1059,24 @@ enum BankFloatLayout {
     PlanarF32Only,
 }
 
-fn decode_track_from_parts(
+/// Whether a track's clusters live entirely in the raw remainder stream, so decoding it never
+/// needs the chunk's solid streams.
+fn track_is_raw_only(c_recs: &[ClusterSpan]) -> bool {
+    c_recs
+        .iter()
+        .all(|&(_, _, _, s0l, _, s1l, _, s2l, _, _)| s0l == 0 && s1l == 0 && s2l == 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_track_from_parts<'a>(
     meta: &BankTrackMeta,
     c_recs: &[ClusterSpan],
     codebook: Option<&[[u8; NUM_BANDS]; 256]>,
-    chunk_s0: &[u8],
-    chunk_s1: &[u8],
-    chunk_s2: &[u8],
+    chunk_s0: &'a [u8],
+    chunk_s1: &'a [u8],
+    chunk_s2: &'a [u8],
     raw_r: &[u8],
+    version: u8,
 ) -> Result<DecodedAudio, QuaAudioError> {
     decode_track_from_parts_with_layout(
         meta,
@@ -1042,18 +1086,21 @@ fn decode_track_from_parts(
         chunk_s1,
         chunk_s2,
         raw_r,
+        version,
         BankFloatLayout::InterleavedWithExactI32,
     )
 }
 
-fn decode_track_from_parts_with_layout(
+#[allow(clippy::too_many_arguments)]
+fn decode_track_from_parts_with_layout<'a>(
     meta: &BankTrackMeta,
     c_recs: &[ClusterSpan],
     codebook: Option<&[[u8; NUM_BANDS]; 256]>,
-    chunk_s0: &[u8],
-    chunk_s1: &[u8],
-    chunk_s2: &[u8],
+    chunk_s0: &'a [u8],
+    chunk_s1: &'a [u8],
+    chunk_s2: &'a [u8],
     raw_r: &[u8],
+    version: u8,
     layout: BankFloatLayout,
 ) -> Result<DecodedAudio, QuaAudioError> {
     let ch = meta.channels as usize;
@@ -1087,21 +1134,24 @@ fn decode_track_from_parts_with_layout(
             let mut cursor = meta.leading_silent_samples as usize;
             for &(fl, sc, s0o, s0l, s1o, s1l, s2o, s2l, ro, rl) in c_recs {
                 let s_cnt = sc as usize;
-                let s0_slice = chunk_s0
-                    .get(s0o as usize..(s0o + s0l) as usize)
-                    .ok_or_else(|| {
-                        QuaAudioError::CorruptedStream("QAAB lossless s0 span OOB".into())
-                    })?;
-                let s1_slice = chunk_s1
-                    .get(s1o as usize..(s1o + s1l) as usize)
-                    .ok_or_else(|| {
-                        QuaAudioError::CorruptedStream("QAAB lossless s1 span OOB".into())
-                    })?;
-                let s2_slice = chunk_s2
-                    .get(s2o as usize..(s2o + s2l) as usize)
-                    .ok_or_else(|| {
-                        QuaAudioError::CorruptedStream("QAAB lossless s2 span OOB".into())
-                    })?;
+                // Zero-length spans (time-domain clusters keep everything in `rem`) never
+                // touch the solid streams, which may not even be decompressed.
+                let span = |chunk: &'a [u8], off: u32, len: u32, what: &str| {
+                    if len == 0 {
+                        Ok(&[][..])
+                    } else {
+                        chunk
+                            .get(off as usize..(off as usize + len as usize))
+                            .ok_or_else(|| {
+                                QuaAudioError::CorruptedStream(format!(
+                                    "QAAB lossless {what} span OOB"
+                                ))
+                            })
+                    }
+                };
+                let s0_slice = span(chunk_s0, s0o, s0l, "s0")?;
+                let s1_slice = span(chunk_s1, s1o, s1l, "s1")?;
+                let s2_slice = span(chunk_s2, s2o, s2l, "s2")?;
                 let rm_slice = raw_r.get(ro as usize..(ro + rl) as usize).ok_or_else(|| {
                     QuaAudioError::CorruptedStream("QAAB lossless rem span OOB".into())
                 })?;
@@ -1121,6 +1171,9 @@ fn decode_track_from_parts_with_layout(
                 return Err(QuaAudioError::CorruptedStream(
                     "QAAB lossless track CRC32 mismatch".into(),
                 ));
+            }
+            if meta.precision == SamplePrecision::Float32 && version < FORMAT_VERSION {
+                crate::legacy_float_ints_to_bits(&mut out_i32);
             }
             let (pcm_i32, pcm_f32) = match layout {
                 BankFloatLayout::InterleavedWithExactI32 => {
@@ -1240,11 +1293,12 @@ pub struct SolidBankArchive {
     tracks: Vec<(BankTrackMeta, Vec<ClusterSpan>)>,
     key_index: HashMap<String, usize>,
     chunk_cache: Mutex<Vec<(usize, Arc<DecompressedChunk>)>>,
+    version: u8,
 }
 
 impl SolidBankArchive {
     pub fn open(bytes: Arc<[u8]>) -> Result<Self, QuaAudioError> {
-        let (codebook, chunk_ranges, tracks) = parse_solid_bank_ranges(&bytes)?;
+        let (codebook, chunk_ranges, tracks, version) = parse_solid_bank_ranges(&bytes)?;
         let mut key_index = HashMap::with_capacity(tracks.len());
         for (idx, (meta, _)) in tracks.iter().enumerate() {
             key_index.insert(meta.key.clone(), idx);
@@ -1256,6 +1310,7 @@ impl SolidBankArchive {
             tracks,
             key_index,
             chunk_cache: Mutex::new(Vec::with_capacity(2)),
+            version,
         })
     }
 
@@ -1303,6 +1358,7 @@ impl SolidBankArchive {
                 &[],
                 &[],
                 &[],
+                self.version,
                 layout,
             );
         }
@@ -1315,6 +1371,19 @@ impl SolidBankArchive {
         }
         let (r0, r1, r2, r3) = self.chunk_ranges[chunk_id];
         let raw_r = &self.bytes[r3[0]..r3[1]];
+        if meta.mode == CodecMode::Lossless && track_is_raw_only(c_recs) {
+            return decode_track_from_parts_with_layout(
+                meta,
+                c_recs,
+                self.codebook.as_ref(),
+                &[],
+                &[],
+                &[],
+                raw_r,
+                self.version,
+                layout,
+            );
+        }
 
         let cached_chunk = {
             let mut cache = self.chunk_cache.lock().unwrap();
@@ -1365,18 +1434,19 @@ impl SolidBankArchive {
             &chunk.1,
             &chunk.2,
             raw_r,
+            self.version,
             layout,
         )
     }
 }
 
 pub fn list_solid_bank(bytes: &[u8]) -> Result<Vec<BankTrackMeta>, QuaAudioError> {
-    let (_, _, tracks) = parse_solid_bank_ranges(bytes)?;
+    let (_, _, tracks, _) = parse_solid_bank_ranges(bytes)?;
     Ok(tracks.into_iter().map(|(m, _)| m).collect())
 }
 
 pub fn decode_bank_track(bytes: &[u8], track_key: &str) -> Result<DecodedAudio, QuaAudioError> {
-    let (codebook, chunk_ranges, tracks) = parse_solid_bank_ranges(bytes)?;
+    let (codebook, chunk_ranges, tracks, version) = parse_solid_bank_ranges(bytes)?;
     let (meta, c_recs) = tracks
         .into_iter()
         .find(|(m, _)| m.key == track_key)
@@ -1389,7 +1459,16 @@ pub fn decode_bank_track(bytes: &[u8], track_key: &str) -> Result<DecodedAudio, 
         .saturating_sub(meta.leading_silent_samples)
         .saturating_sub(meta.trailing_silent_samples) as usize;
     if active_samples == 0 || c_recs.is_empty() {
-        return decode_track_from_parts(&meta, &c_recs, codebook.as_ref(), &[], &[], &[], &[]);
+        return decode_track_from_parts(
+            &meta,
+            &c_recs,
+            codebook.as_ref(),
+            &[],
+            &[],
+            &[],
+            &[],
+            version,
+        );
     }
 
     let chunk_id = meta.solid_chunk_id as usize;
@@ -1399,6 +1478,18 @@ pub fn decode_bank_track(bytes: &[u8], track_key: &str) -> Result<DecodedAudio, 
         ));
     }
     let (r0, r1, r2, r3) = chunk_ranges[chunk_id];
+    if meta.mode == CodecMode::Lossless && track_is_raw_only(&c_recs) {
+        return decode_track_from_parts(
+            &meta,
+            &c_recs,
+            codebook.as_ref(),
+            &[],
+            &[],
+            &[],
+            &bytes[r3[0]..r3[1]],
+            version,
+        );
+    }
     let (r_s0, r_s1, r_s2) = par_join3(
         || {
             let mut sp = 0usize;
@@ -1423,6 +1514,7 @@ pub fn decode_bank_track(bytes: &[u8], track_key: &str) -> Result<DecodedAudio, 
         &chunk_s1,
         &chunk_s2,
         &bytes[r3[0]..r3[1]],
+        version,
     )
 }
 

@@ -1,14 +1,18 @@
 //! # QuaAudio (`quaaudio`)
 //!
-//! Cleanroom high-compression spectral lossless & perceptual binaural spatial VBR audio codec
+//! Cleanroom high-compression lossless & perceptual binaural spatial VBR audio codec
 //! with dual-level solid compression (`.qaa` seekable solid clusters + `.qaab` multi-track solid banks)
 //! designed for **QuaEngine**.
+//!
+//! Lossless mode reproduces 8/16/24/32-bit integer and 32-bit float PCM bit-exactly at any
+//! sample rate (see [`lossless`]).
 
 pub mod bank;
 pub mod dsp;
 pub mod entropy;
 pub mod format;
 pub mod lossless;
+pub(crate) mod lossless_td;
 pub mod lossy;
 pub(crate) mod parallel;
 pub mod simd;
@@ -41,38 +45,61 @@ pub enum CompressionLevel {
     High,
 }
 
-/// Convert integer PCM (`Int8`, `Int16`, `Int24`) into normalized `[-1.0, 1.0]` `f32` samples.
-pub fn pcm_i32_to_f32(pcm: &[i32], precision: SamplePrecision) -> Vec<f32> {
-    let scale = match precision {
+/// Scale that maps integer PCM of `precision` onto `[-1.0, 1.0)`.
+pub(crate) fn int_pcm_scale(precision: SamplePrecision) -> f32 {
+    match precision {
         SamplePrecision::Int8 => 1.0 / 128.0,
-        SamplePrecision::Int16 => 1.0 / 32768.0,
-        SamplePrecision::Int24 | SamplePrecision::Float32 => 1.0 / 8_388_608.0,
-    };
+        SamplePrecision::Int16 => 1.0 / 32_768.0,
+        SamplePrecision::Int24 => 1.0 / 8_388_608.0,
+        SamplePrecision::Int32 => 1.0 / 2_147_483_648.0,
+        // Only used for version 1 lossless files, which stored float input as 24-bit integers.
+        SamplePrecision::Float32 => 1.0 / 8_388_608.0,
+    }
+}
+
+/// Convert decoded PCM into `f32` samples, writing into `out` (`out.len() == pcm.len()`).
+///
+/// Integer precisions are normalised to `[-1.0, 1.0)`. `Float32` buffers hold exact IEEE-754
+/// bit patterns (format version 2) and are reinterpreted without any rounding.
+pub fn pcm_i32_to_f32_into(pcm: &[i32], precision: SamplePrecision, out: &mut [f32]) {
+    if precision == SamplePrecision::Float32 {
+        for (o, &v) in out.iter_mut().zip(pcm) {
+            *o = f32::from_bits(v as u32);
+        }
+    } else {
+        simd::pcm_i32_to_f32_into(pcm, int_pcm_scale(precision), out);
+    }
+}
+
+/// Convert decoded PCM into `f32` samples (see [`pcm_i32_to_f32_into`]).
+pub fn pcm_i32_to_f32(pcm: &[i32], precision: SamplePrecision) -> Vec<f32> {
     let mut out = vec![0.0f32; pcm.len()];
-    simd::pcm_i32_to_f32_into(pcm, scale, &mut out);
+    pcm_i32_to_f32_into(pcm, precision, &mut out);
     out
 }
 
-/// Convert interleaved integer PCM directly into planar channel-contiguous `f32` (`[ch0..., ch1...]`).
+/// Convert interleaved PCM directly into planar channel-contiguous `f32` (`[ch0..., ch1...]`).
 pub fn pcm_i32_to_planar_f32(pcm: &[i32], channels: usize, precision: SamplePrecision) -> Vec<f32> {
-    let scale = match precision {
-        SamplePrecision::Int8 => 1.0 / 128.0,
-        SamplePrecision::Int16 => 1.0 / 32768.0,
-        SamplePrecision::Int24 | SamplePrecision::Float32 => 1.0 / 8_388_608.0,
-    };
     let ch = channels.max(1);
     if ch == 1 {
-        return pcm
-            .iter()
-            .map(|&s| (s as f32 * scale).clamp(-1.0, 1.0))
-            .collect();
+        return pcm_i32_to_f32(pcm, precision);
     }
     let frames = pcm.len() / ch;
     let mut out = vec![0.0f32; frames * ch];
-    for i in 0..frames {
-        let src_base = i * ch;
-        for c in 0..ch {
-            out[c * frames + i] = (pcm[src_base + c] as f32 * scale).clamp(-1.0, 1.0);
+    if precision == SamplePrecision::Float32 {
+        for i in 0..frames {
+            let src_base = i * ch;
+            for c in 0..ch {
+                out[c * frames + i] = f32::from_bits(pcm[src_base + c] as u32);
+            }
+        }
+    } else {
+        let scale = int_pcm_scale(precision);
+        for i in 0..frames {
+            let src_base = i * ch;
+            for c in 0..ch {
+                out[c * frames + i] = (pcm[src_base + c] as f32 * scale).clamp(-1.0, 1.0);
+            }
         }
     }
     out
@@ -93,6 +120,44 @@ pub fn interleaved_f32_to_planar(pcm: &[f32], channels: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Version 1 lossless files stored `Float32` input as 24-bit integers. Rewrite such samples
+/// as IEEE-754 bit patterns so every lossless `Float32` buffer has the same meaning.
+pub(crate) fn legacy_float_ints_to_bits(pcm: &mut [i32]) {
+    for v in pcm.iter_mut() {
+        *v = ((*v as f32) * (1.0 / 8_388_608.0)).to_bits() as i32;
+    }
+}
+
+/// Parse a RIFF/WAVE file and encode it losslessly. 8/16/24/32-bit integer and 32-bit float
+/// PCM are reproduced bit-exactly at any supported sample rate.
+pub fn encode_wav_lossless(
+    wav_bytes: &[u8],
+    level: CompressionLevel,
+) -> Result<Vec<u8>, QuaAudioError> {
+    let wav = parse_wav(wav_bytes)?;
+    encode_lossless_qaa_with_level(
+        &wav.pcm_i32,
+        wav.channels,
+        wav.sample_rate,
+        wav.precision,
+        true,
+        level,
+    )
+}
+
+/// Decode a `.qaa` file into a RIFF/WAVE buffer. Lossless files come back in their original
+/// sample format bit-exactly; lossy files are written as float, 24-bit or 16-bit PCM.
+pub fn decode_qaa_to_wav(bytes: &[u8]) -> Result<Vec<u8>, QuaAudioError> {
+    let d = decode_qaa(bytes)?;
+    Ok(write_wav_exact(
+        d.sample_rate,
+        d.channels,
+        d.precision,
+        d.pcm_i32.as_deref(),
+        &d.pcm_f32,
+    ))
 }
 
 /// Unified `.qaa` decoder returning normalized `f32` PCM (plus exact `i32` PCM when `Lossless`).

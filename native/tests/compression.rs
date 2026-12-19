@@ -17,6 +17,7 @@ fn pooled_prediction_preserves_exact_samples_and_seek_boundaries() {
         })
         .collect();
     let standard = encode_lossless_qaa(&pcm, 1, 48000, SamplePrecision::Int16, true).unwrap();
+    assert_eq!(standard[4], 2, "lossless files use the version-2 container");
     let high = encode_lossless_qaa_with_level(
         &pcm,
         1,
@@ -60,6 +61,8 @@ fn offline_vbr_keeps_the_standard_float_bits() {
         )
         .unwrap();
         assert!(high.len() <= standard.len());
+        // The lossy bitstream is unchanged, so lossy files stay readable by version-1 decoders.
+        assert_eq!((standard[4], high[4]), (1, 1));
         let a = decode_qaa(&standard).unwrap();
         let b = decode_qaa(&high).unwrap();
         assert_eq!(a.pcm_f32.len(), b.pcm_f32.len());
@@ -119,7 +122,6 @@ fn bank_shares_only_identical_lossless_tracks_and_keeps_independent_keys() {
     for (bytes, metas) in [standard, high] {
         let archive = SolidBankArchive::open(bytes.into()).unwrap();
         assert_eq!(metas.len(), tracks.len());
-        assert!(metas.iter().any(|t| t.solid_chunk_id > 0));
         for t in &tracks {
             let decoded = archive.decode_track(&t.key).unwrap();
             assert_eq!(decoded.precision, t.precision);

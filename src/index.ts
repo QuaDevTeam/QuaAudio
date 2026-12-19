@@ -85,7 +85,8 @@ function readLastBytes(wasm: QuaAudioWasmExports): Uint8Array {
 }
 
 /**
- * Encode a WAV byte buffer into `.qaa` (defaults to spectral lossless + solid clusters).
+ * Encode a WAV byte buffer into `.qaa` (defaults to lossless + solid clusters). Lossless mode keeps
+ * the WAV's own format (8/16/24/32-bit integer or 32-bit float) bit-exactly.
  */
 export async function encodeWavToQuaAudio(
   wavBytes: Uint8Array,
@@ -111,8 +112,17 @@ export async function encodeWavToQuaAudio(
   }
 }
 
+const INT_PRECISION_SCALE: Record<Exclude<QuaAudioSamplePrecision, 'float32'>, number> = {
+  int8: 127,
+  int16: 32767,
+  int24: 8388607,
+  int32: 2147483647,
+}
+
 /**
- * Encode raw interleaved PCM (`Int32Array` for lossless or `Float32Array` in `[-1, 1]` for lossy/lossless) into `.qaa`.
+ * Encode raw interleaved PCM into `.qaa`: integer samples (`Int16Array`, or `Int32Array` holding
+ * values of the chosen bit depth) or `Float32Array`. Lossless `Float32Array` input is stored
+ * bit-exactly unless an integer `precision` is requested, which quantizes `[-1, 1]` first.
  */
 export async function encodePcmToQuaAudio(
   pcm: Float32Array | Int32Array | Int16Array,
@@ -126,7 +136,7 @@ export async function encodePcmToQuaAudio(
 
   if (mode === 'lossless') {
     const precision: QuaAudioSamplePrecision = options.precision
-      ?? (pcm instanceof Int16Array ? 'int16' : 'int24')
+      ?? (pcm instanceof Int16Array ? 'int16' : pcm instanceof Float32Array ? 'float32' : 'int24')
     let ints: Int32Array
     if (pcm instanceof Int32Array) {
       ints = pcm
@@ -134,8 +144,12 @@ export async function encodePcmToQuaAudio(
     else if (pcm instanceof Int16Array) {
       ints = Int32Array.from(pcm)
     }
+    else if (precision === 'float32') {
+      // Exact IEEE-754 bit patterns; the codec restores them bit for bit.
+      ints = new Int32Array(pcm.buffer, pcm.byteOffset, pcm.length)
+    }
     else {
-      const scale = precision === 'int16' ? 32767 : 8388607
+      const scale = INT_PRECISION_SCALE[precision]
       ints = new Int32Array(pcm.length)
       for (let i = 0; i < pcm.length; i++) {
         ints[i] = Math.round(Math.max(-1, Math.min(1, pcm[i]!)) * scale)
@@ -175,7 +189,11 @@ export async function encodePcmToQuaAudio(
     }
   }
   else {
-    const scale = options.precision === 'int16' ? 32768 : 8388608
+    const scale = options.precision === 'int8'
+      ? 128
+      : options.precision === 'int16'
+        ? 32768
+        : options.precision === 'int32' ? 2147483648 : 8388608
     floats = new Float32Array(pcm.length)
     for (let i = 0; i < pcm.length; i++) {
       floats[i] = Math.max(-1, Math.min(1, pcm[i]! / scale))

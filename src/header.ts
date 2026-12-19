@@ -7,11 +7,12 @@ export const QAAR_MIME_TYPE = 'audio/x-quaaudio-ref'
 
 export type QuaAudioCompressionLevel = 'standard' | 'high'
 export type QuaAudioMode = 'lossless' | 'lossy'
-export type QuaAudioSamplePrecision = 'int8' | 'int16' | 'int24' | 'float32'
+export type QuaAudioSamplePrecision = 'int8' | 'int16' | 'int24' | 'int32' | 'float32'
 
 export interface QuaAudioEncodeOptions {
   /**
-   * Compression mode. Defaults to `'lossless'` (reversible spectral IntMDCT + blank elision).
+   * Compression mode. Defaults to `'lossless'` (bit-exact adaptive linear prediction + rANS,
+   * with blank elision).
    */
   mode?: QuaAudioMode
   /** Offline 'high' spends more build time on lossless prediction and lets VBR
@@ -27,7 +28,10 @@ export interface QuaAudioEncodeOptions {
    */
   solid?: boolean
   /**
-   * Sample precision metadata / lossless bit-depth (`'int16'` default, `'int24'` for 24-bit studio audio).
+   * Sample precision / lossless bit depth. `Int16Array` input defaults to `'int16'`, `Int32Array`
+   * to `'int24'` and lossless `Float32Array` input to `'float32'`, which keeps every float bit
+   * pattern (including NaN, infinities and `-0`). Choosing an integer precision for `Float32Array`
+   * input quantizes `[-1, 1]` to that bit depth first. `'int32'` stores full 32-bit integers.
    */
   precision?: QuaAudioSamplePrecision
 }
@@ -142,19 +146,25 @@ export function precisionToCode(p: QuaAudioSamplePrecision = 'int16'): number {
       return 2
     case 'float32':
       return 3
+    case 'int32':
+      return 4
   }
 }
 
 export function codeToPrecision(code: number): QuaAudioSamplePrecision {
-  switch (code & 3) {
+  switch (code) {
     case 0:
       return 'int8'
     case 1:
       return 'int16'
     case 2:
       return 'int24'
-    default:
+    case 3:
       return 'float32'
+    case 4:
+      return 'int32'
+    default:
+      throw new Error(`Unsupported QuaAudio sample precision code: ${code}`)
   }
 }
 
@@ -213,7 +223,7 @@ export function inspectQuaAudio(bytes: Uint8Array): QuaAudioHeaderInfo {
     mode: isLossy ? 'lossy' : 'lossless',
     targetRatio: isLossy ? modeParam / 100 : undefined,
     solidClusters: (flags & 0x02) !== 0,
-    precision: codeToPrecision((flags >> 2) & 0x03),
+    precision: codeToPrecision((flags >> 2) & 0x07),
     channels,
     sampleRate,
     totalSamples,
@@ -233,7 +243,7 @@ export function parseQuaAudioPointer(bytes: Uint8Array): QuaAudioPointerInfo {
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const version = view.getUint8(4)
-  if (version !== 1) {
+  if (version !== 1 && version !== 2) {
     throw new Error(`Unsupported QAAR pointer version: ${version}`)
   }
   const channels = view.getUint8(5)
@@ -270,7 +280,8 @@ export function createQuaAudioPointer(info: Omit<QuaAudioPointerInfo, 'durationS
   out[1] = 0x41 // A
   out[2] = 0x41 // A
   out[3] = 0x52 // R
-  view.setUint8(4, 1)
+  // Version 2 is only needed for precisions that version 1 readers cannot represent.
+  view.setUint8(4, info.precision === 'int32' ? 2 : 1)
   view.setUint8(5, info.channels)
   view.setUint8(6, precisionToCode(info.precision))
   view.setUint8(7, 0)

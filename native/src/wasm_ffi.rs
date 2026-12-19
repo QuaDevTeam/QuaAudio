@@ -357,16 +357,12 @@ pub unsafe extern "C" fn qaa_encode_wav_bytes_with_level(
         Err(e) => return set_err(e.to_string()),
     };
     let res = if mode == 0 {
-        let prec = if wav.precision == SamplePrecision::Float32 {
-            SamplePrecision::Int24
-        } else {
-            wav.precision
-        };
+        // Float32 WAV keeps its exact IEEE-754 bit patterns in `pcm_i32` (format v2).
         encode_lossless_qaa_with_level(
             &wav.pcm_i32,
             wav.channels,
             wav.sample_rate,
-            prec,
+            wav.precision,
             solid_clusters != 0,
             level,
         )
@@ -736,16 +732,11 @@ pub unsafe extern "C" fn qaa_build_solid_bank_from_wavs_with_level(
                 target_ratio_x100: mode_code,
             }
         };
-        let prec = if mode == CodecMode::Lossless && wav.precision == SamplePrecision::Float32 {
-            SamplePrecision::Int24
-        } else {
-            wav.precision
-        };
         inputs.push(BankTrackInput {
             key,
             sample_rate: wav.sample_rate,
             channels: wav.channels,
-            precision: prec,
+            precision: wav.precision,
             mode,
             pcm_i32: wav.pcm_i32,
             pcm_f32: wav.pcm_f32,

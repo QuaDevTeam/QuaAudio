@@ -5815,7 +5815,7 @@ mod tests {
         let mut b = [0u8; 32];
         for i in 0..32 {
             a[i] = (i * 17 + 3) as u8;
-            b[i] = (255 - i * 9) as u8;
+            b[i] = 255u8.wrapping_sub((i * 9) as u8);
         }
         let ref_d: u32 = (0..32).map(|i| (a[i] as i32 - b[i] as i32).unsigned_abs()).sum();
         assert_eq!(l1_dist_u8_32(&a, &b), ref_d);

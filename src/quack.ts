@@ -1,4 +1,4 @@
-import type { QuaAudioEncodeOptions, QuaAudioMode } from './index.js'
+import type { QuaAudioEncodeOptions, QuaAudioMode, QuaAudioSamplePrecision } from './index.js'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -127,7 +127,7 @@ function parseWavQuickMeta(wavBytes: Uint8Array): {
   sampleRate: number
   channels: number
   totalSamples: number
-  precision: 'int8' | 'int16' | 'int24' | 'float32'
+  precision: QuaAudioSamplePrecision
 } {
   const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength)
   let pos = 12
@@ -164,13 +164,13 @@ function parseWavQuickMeta(wavBytes: Uint8Array): {
 
   const bytesPerSample = Math.max(1, bitsPerSample >> 3)
   const totalSamples = Math.floor(dataBytes / Math.max(1, channels * bytesPerSample))
-  const precision = fmtTag === 3
+  const precision: QuaAudioSamplePrecision = fmtTag === 3
     ? 'float32'
     : bitsPerSample <= 8
       ? 'int8'
       : bitsPerSample <= 16
         ? 'int16'
-        : 'int24'
+        : bitsPerSample <= 24 ? 'int24' : 'int32'
 
   return { sampleRate, channels, totalSamples, precision }
 }
@@ -507,7 +507,7 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
         trackKey: item.trackKey,
         sampleRate: item.meta.sampleRate,
         channels: item.meta.channels,
-        precision: mode === 'lossless' && item.meta.precision === 'float32' ? 'int24' : item.meta.precision,
+        precision: item.meta.precision,
         totalSamples: item.meta.totalSamples,
       })
       const pointerBuffer = Buffer.from(pointerBytes.buffer, pointerBytes.byteOffset, pointerBytes.byteLength)

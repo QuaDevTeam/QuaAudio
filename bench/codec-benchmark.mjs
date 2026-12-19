@@ -212,7 +212,10 @@ async function main() {
       assert.ok(ratioError(encoded.length) <= ratioError(original.length), label + ' ratio error')
     }
     const reference = await baseline.decodeQuaAudio(original)
-    checkPlayback(label, reference, await baseline.decodeQuaAudio(encoded))
+    // Old decoders can only read files whose container version did not change
+    // (lossless files moved to version 2; lossy files stay at version 1).
+    if (encoded[4] === original[4])
+      checkPlayback(label, reference, await baseline.decodeQuaAudio(encoded))
     checkPlayback(label, reference, await decodeQuaAudio(encoded))
     checkPlayback(label, reference, await decodeQuaAudio(original))
     return encoded
@@ -221,7 +224,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), 'quaaudio-bench-'))
   try {
     const sr = 48_000
-    console.log('=== 1. Spectral Lossless & Blank-Elision Benchmark ===')
+    console.log('=== 1. Lossless & Blank-Elision Benchmark ===')
 
     // Case A: Galgame Dialogue Voice + Pauses (4s stereo 16-bit = 768,000 B)
     const voiceFrames = sr * 4
@@ -285,7 +288,8 @@ async function main() {
       assert.ok(solidBank.length <= original.length, 'bank grew')
       for (const { key } of bankInputs) {
         const reference = await baseline.decodeSolidBankTrack(original, key)
-        checkPlayback(key, reference, await baseline.decodeSolidBankTrack(solidBank, key))
+        if (solidBank[4] === original[4])
+          checkPlayback(key, reference, await baseline.decodeSolidBankTrack(solidBank, key))
         checkPlayback(key, reference, await decodeSolidBankTrack(solidBank, key))
         checkPlayback(key, reference, await decodeSolidBankTrack(original, key))
       }

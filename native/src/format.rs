@@ -5,7 +5,26 @@ use std::fmt;
 pub const QAA_MAGIC: [u8; 4] = *b"QAA1";
 pub const QAAB_MAGIC: [u8; 4] = *b"QAAB";
 pub const QAAR_MAGIC: [u8; 4] = *b"QAAR";
-pub const FORMAT_VERSION: u8 = 1;
+/// Container version written for lossless files and banks (time-domain lossless clusters,
+/// `Int32` precision and bit-exact `Float32`).
+pub const FORMAT_VERSION: u8 = 2;
+/// Version written when nothing in the file needs version 2 (lossy-only files and banks),
+/// so older decoders keep reading them.
+pub const LEGACY_FORMAT_VERSION: u8 = 1;
+
+/// Whether a decoder of this crate understands the given container version.
+pub fn is_supported_version(version: u8) -> bool {
+    (LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&version)
+}
+
+/// Oldest container version able to describe audio of this mode and precision.
+pub fn required_version(lossless: bool, precision: SamplePrecision) -> u8 {
+    if lossless || precision == SamplePrecision::Int32 {
+        FORMAT_VERSION
+    } else {
+        LEGACY_FORMAT_VERSION
+    }
+}
 
 /// Default MDCT hop length (1024 samples per frame; 2048-sample lapped window).
 pub const FRAME_SAMPLES: usize = 1024;
@@ -38,7 +57,11 @@ pub enum SamplePrecision {
     Int8 = 0,
     Int16 = 1,
     Int24 = 2,
+    /// IEEE-754 single precision. Lossless (format v2) stores the exact bit patterns in the
+    /// `i32` sample buffers (`f32::to_bits`).
     Float32 = 3,
+    /// Full 32-bit integer PCM (format v2).
+    Int32 = 4,
 }
 
 impl SamplePrecision {
@@ -48,6 +71,7 @@ impl SamplePrecision {
             1 => Ok(Self::Int16),
             2 => Ok(Self::Int24),
             3 => Ok(Self::Float32),
+            4 => Ok(Self::Int32),
             _ => Err(QuaAudioError::InvalidFormat(format!(
                 "unsupported sample precision code: {v}"
             ))),
@@ -59,7 +83,7 @@ impl SamplePrecision {
             Self::Int8 => 8,
             Self::Int16 => 16,
             Self::Int24 => 24,
-            Self::Float32 => 32,
+            Self::Float32 | Self::Int32 => 32,
         }
     }
 
@@ -68,7 +92,7 @@ impl SamplePrecision {
             Self::Int8 => 1,
             Self::Int16 => 2,
             Self::Int24 => 3,
-            Self::Float32 => 4,
+            Self::Float32 | Self::Int32 => 4,
         }
     }
 }
@@ -153,7 +177,7 @@ impl QaaHeader {
         if self.solid_clusters {
             flags |= 0x02;
         }
-        flags |= (self.precision as u8 & 0x03) << 2;
+        flags |= (self.precision as u8 & 0x07) << 2;
         out.push(flags);
         out.push(self.channels);
         out.push(0); // reserved
@@ -177,7 +201,7 @@ impl QaaHeader {
             return Err(QuaAudioError::InvalidFormat("bad QAA1 magic".into()));
         }
         let version = bytes[4];
-        if version != FORMAT_VERSION {
+        if !is_supported_version(version) {
             return Err(QuaAudioError::Unsupported(format!(
                 "unsupported QAA version {version}"
             )));
@@ -189,7 +213,7 @@ impl QaaHeader {
                 "invalid channel count {channels}"
             )));
         }
-        let precision = SamplePrecision::from_u8((flags >> 2) & 0x03)?;
+        let precision = SamplePrecision::from_u8((flags >> 2) & 0x07)?;
         let solid_clusters = (flags & 0x02) != 0;
         let sample_rate = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if sample_rate == 0 || sample_rate > 768_000 {
@@ -249,7 +273,7 @@ impl QaarPointer {
         let key_bytes = self.track_key.as_bytes();
         let mut out = Vec::with_capacity(24 + bank_bytes.len() + key_bytes.len());
         out.extend_from_slice(&QAAR_MAGIC);
-        out.push(FORMAT_VERSION);
+        out.push(required_version(false, self.precision));
         out.push(self.channels);
         out.push(self.precision as u8);
         out.push(0);
@@ -266,7 +290,7 @@ impl QaarPointer {
         if bytes.len() < 24 || bytes[0..4] != QAAR_MAGIC {
             return Err(QuaAudioError::InvalidFormat("bad QAAR magic".into()));
         }
-        if bytes[4] != FORMAT_VERSION {
+        if !is_supported_version(bytes[4]) {
             return Err(QuaAudioError::Unsupported(format!(
                 "unsupported QAAR version {}",
                 bytes[4]
