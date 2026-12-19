@@ -31,7 +31,7 @@ quaaudio info <input.qaa|input.qaab>
 ### `encode`: compress one track to `.qaa`
 
 ```sh
-# Spectral lossless (default)
+# Lossless (default): 8/16/24/32-bit integer and 32-bit float WAV, bit-exact
 quaaudio encode input.wav -o output.qaa
 
 # Perceptual spatial VBR targeting 12:1 compression

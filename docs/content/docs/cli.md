@@ -31,7 +31,7 @@ quaaudio info <input.qaa|input.qaab>
 ### `encode`：编码单条音频为 `.qaa`
 
 ```sh
-# 默认频谱无损压缩 + 固实簇
+# 默认无损压缩 + 固实簇：8/16/24/32-bit 整数与 32-bit 浮点 WAV 逐比特还原
 quaaudio encode input.wav -o output.qaa
 
 # 听感空间 VBR，目标压缩比 12:1
@@ -41,7 +41,7 @@ quaaudio encode master.wav -o bgm.qaa --lossy --ratio 12
 quaaudio encode voice.flac -o voice.qaa
 ```
 
-- `--lossless`：启用频谱无损（默认）。
+- `--lossless`：启用无损（默认）。
 - `--lossy` / `--vbr`：启用听感空间 VBR。
 - `--ratio <N>` / `--target-ratio <N>`：指定目标压缩比，默认 `8.0`。
 - `--no-solid`：关闭单轨帧簇内的跨帧 LZ77 + rANS 压缩。

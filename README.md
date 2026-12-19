@@ -7,8 +7,8 @@
   </a>
 </p>
 
-<p align="center"><b>Cleanroom spectral lossless & perceptual spatial audio codec for QuaEngine.</b><br>
-Bit-exact IntMDCT lossless, full-bandwidth binaural VBR, and cross-track solid <code>.qaab</code> banks across Rust, WASM, and Quack.</p>
+<p align="center"><b>Cleanroom lossless & perceptual spatial audio codec for QuaEngine.</b><br>
+Bit-exact lossless for 8–32-bit integer and float PCM, full-bandwidth binaural VBR, and cross-track solid <code>.qaab</code> banks across Rust, WASM, and Quack.</p>
 
 <p align="center"><a href="https://audio.quaengine.com/en/">Live demo</a> · <a href="https://audio.quaengine.com/docs/en/typescript/">TypeScript & WebAudio</a> · <a href="https://audio.quaengine.com/docs/en/rust/">Rust & streaming</a> · <a href="https://audio.quaengine.com/docs/en/quack/">Quack banks</a> · <a href="https://audio.quaengine.com/docs/en/api/">API Reference</a> · <a href="CLEANROOM.md">Cleanroom & IP</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
@@ -18,7 +18,7 @@ Bit-exact IntMDCT lossless, full-bandwidth binaural VBR, and cross-track solid <
 import { encodePcmToQuaAudio, inspectQuaAudio } from '@quajs/quaaudio'
 import { decodeQuaAudioToAudioBuffer } from '@quajs/quaaudio/web-audio'
 
-// Default: bit-exact Q24 IntMDCT spectral lossless with solid frame clusters
+// Default: bit-exact lossless with solid frame clusters
 const lossless = await encodePcmToQuaAudio(pcmInt16, { sampleRate: 48000, channels: 2 })
 
 // Full-bandwidth binaural Spatial VBR targeting 12:1 compression
@@ -84,7 +84,7 @@ Short clips (`< 15s` by default) are grouped by directory and locale, ordered by
 
 | Target | Container | Core mechanism | Best for |
 | --- | --- | --- | --- |
-| Lossless single track | `.qaa` (`QAA1`) | 3-shear `IntMDCT` (`Q24` trig) + 6-stage silence/M-S/band elision + `LPC-8` competition | Archival, `x86_64` / `aarch64` / `wasm32` bit-exact parity (`maxAbsDiff = 0`), long BGM streaming |
+| Lossless single track | `.qaa` (`QAA1`) | Adaptive-block LPC (order <= 32) + `L/R`/`M/S`/`L/S`/`R/S` stereo + context-modeled rANS, silence and wasted-bit elision | 8/16/24/32-bit int and 32-bit float at any sample rate, bit-exact on `x86_64` / `aarch64` / `wasm32` (`maxAbsDiff = 0`), long BGM streaming |
 | Spatial VBR track | `.qaa` (`QAA1`) | Full-Nyquist Princen-Bradley MDCT + Bark/Terhardt masking + `< 2.6 kHz` ITD / `> 2.6 kHz` Gram-Schmidt `QAA-Spatial` | Ratio-targeted distribution (`8:1`–`24:1`) preserving 12–22 kHz air and stereo width |
 | Multi-track bank | `.qaab` + `QAAR` | Bark TSP ordering + 256-entry LBG envelope VQ + 3-stream Lazy LZ77 + `mag_ctx8` rANS (1 MiB window) | Dialogue lines, SFX cues, and repeated character voices |
 
@@ -92,19 +92,19 @@ Measured by `pnpm run bench` (48 kHz stereo):
 
 | Benchmark | QuaAudio | Reference comparison |
 | --- | --- | --- |
-| Synthetic voice (4s, 768,044 B WAV) | 48,010 B (`16.00×`, `maxAbsDiff = 0`) | FLAC-8: 52,583 B (`14.61×`), 8.7% smaller |
-| 12-clip interleaved character bank (2,304,528 B WAV) | Solid `.qaab` 57,535 B (`40.05×`) | Separate `.qaa`: 155,025 B (`14.87×`), 62.9% smaller |
+| Synthetic voice (4s, 768,044 B WAV) | 31,917 B (`24.06×`, `maxAbsDiff = 0`) | FLAC-8: 52,583 B (`14.61×`), 39.3% smaller |
+| 12-clip interleaved character bank (2,304,528 B WAV) | Solid `.qaab` 25,096 B (`91.83×`) | Separate `.qaa`: 75,168 B (`30.66×`), 66.6% smaller |
 | Spatial VBR `12:1` (~128 kbps, 3s master) | `12.03×` (47,899 B), HF `+0.10 dB`, LSD `10.20 dB`, ILD err `0.10 dB` | HF LSD: MP3 `58.61 dB`, Vorbis `42.64 dB`, Opus `14.96 dB` |
 | Spatial VBR `16:1` (~96 kbps, 3s master) | `16.04×` (35,913 B), HF `+0.05 dB`, LSD `10.88 dB`, ILD err `0.11 dB` | HF LSD: MP3 `64.48 dB`, Vorbis `42.64 dB`, Opus `15.72 dB` |
 | Spatial VBR `24:1` (~64 kbps, 3s master) | `24.11×` (23,890 B), HF `+0.06 dB`, LSD `11.91 dB` | MP3: `-91.61 dB` brickwall (`83.20 dB` LSD) |
 
-The bank fixture repeats four synthetic waveforms three times each. With `pnpm run bench --high-compression`, the bank takes 8,167 B and the 4s clip takes 39,927 B. Savings depend on the signal and the amount of repetition.
+The bank fixture repeats four synthetic waveforms three times each. With `pnpm run bench --high-compression`, the bank takes 8,167 B and the 4s clip takes 31,737 B. Savings depend on the signal and the amount of repetition.
 
 ## CLI, develop & verify
 
 ```sh
 # CLI workflows (native/src/bin/quaaudio.rs)
-quaaudio encode input.wav -o output.qaa                  # Spectral lossless (default)
+quaaudio encode input.wav -o output.qaa                  # Lossless (default)
 quaaudio encode input.wav -o output.qaa --lossy --ratio 12
 quaaudio bank ./assets/audio -o ./dist/audio.qaab
 quaaudio info ./dist/audio.qaab

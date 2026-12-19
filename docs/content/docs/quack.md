@@ -18,7 +18,7 @@ export default defineConfig({
   source: './assets',
   output: './dist/game.qpk',
   format: 'qpk',
-  // 默认配置：频谱无损 + 短音轨跨文件 .qaab 固实包 + QAAR 指针
+  // 默认配置：无损 + 短音轨跨文件 .qaab 固实包 + QAAR 指针
   solidAudio: true,
   // 或者使用指定目标压缩比的听感空间 VBR：
   // solidAudio: { mode: 'lossy', targetRatio: 12 },

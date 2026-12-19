@@ -7,8 +7,8 @@
   </a>
 </p>
 
-<p align="center"><b>面向 QuaEngine 的 Cleanroom 频谱无损与双耳空间感知音频编解码器。</b><br>
-提供确定性 IntMDCT 无损压缩、全频带双耳空间 VBR 与跨音轨 <code>.qaab</code> 固实音频包，运行于 Rust、WASM 与 Quack。</p>
+<p align="center"><b>面向 QuaEngine 的 Cleanroom 无损与双耳空间感知音频编解码器。</b><br>
+提供 8–32-bit 整数与浮点 PCM 的逐比特无损压缩、全频带双耳空间 VBR 与跨音轨 <code>.qaab</code> 固实音频包，运行于 Rust、WASM 与 Quack。</p>
 
 <p align="center"><a href="https://audio.quaengine.com/">在线示例</a> · <a href="https://audio.quaengine.com/docs/typescript/">TypeScript 与 WebAudio</a> · <a href="https://audio.quaengine.com/docs/rust/">Rust 与流式解码</a> · <a href="https://audio.quaengine.com/docs/quack/">Quack 固实包</a> · <a href="https://audio.quaengine.com/docs/api/">API 参考</a> · <a href="CLEANROOM.md">Cleanroom 说明</a> · <a href="README.md">English</a></p>
 
@@ -18,7 +18,7 @@
 import { encodePcmToQuaAudio, inspectQuaAudio } from '@quajs/quaaudio'
 import { decodeQuaAudioToAudioBuffer } from '@quajs/quaaudio/web-audio'
 
-// 默认启用 Q24 IntMDCT 频谱无损与帧簇固实压缩
+// 默认启用逐比特无损与帧簇固实压缩
 const lossless = await encodePcmToQuaAudio(pcmInt16, { sampleRate: 48000, channels: 2 })
 
 // 全频带双耳空间感知 VBR，目标压缩比 12:1
@@ -84,7 +84,7 @@ export default defineConfig({
 
 | 目标场景 | 容器格式 | 核心路径 | 适用特点 |
 | --- | --- | --- | --- |
-| 频谱无损单轨 | `.qaa`（`QAA1`） | 三步剪切 `IntMDCT`（`Q24` 定点三角）+ 6 级空白/M-S/频带省略 + `LPC-8` 竞选 | 跨 `x86_64` / `aarch64` / `wasm32` 逐比特无损（`maxAbsDiff = 0`），支持长 BGM 流式解码 |
+| 无损单轨 | `.qaa`（`QAA1`） | 自适应分块 LPC（最高 32 阶）+ `L/R`/`M/S`/`L/S`/`R/S` 立体声 + 上下文建模 rANS，静音与冗余低位省略 | 任意采样率的 8/16/24/32-bit 整数与 32-bit 浮点，跨 `x86_64` / `aarch64` / `wasm32` 逐比特无损（`maxAbsDiff = 0`），支持长 BGM 流式解码 |
 | 听感空间 VBR | `.qaa`（`QAA1`） | 全频带 Princen-Bradley MDCT + Bark/Terhardt 掩蔽 + `<2.6 kHz` ITD / `>2.6 kHz` `QAA-Spatial` | 逼近 `8:1`–`24:1` 目标压缩比，保留 12–22 kHz 高频空气感与双耳声场 |
 | 多音轨固实库 | `.qaab` + `QAAR` | Bark 声学指纹 TSP 重排 + 256 项 LBG 包络码本 + 3 流 Lazy LZ77 + `mag_ctx8` rANS（1 MiB 窗口） | 角色台词、UI 音效与多变体环境音集合 |
 
@@ -92,19 +92,19 @@ export default defineConfig({
 
 | 基准项目 | QuaAudio | 对照结果 |
 | --- | --- | --- |
-| 合成台词无损压缩（4 秒，768,044 B WAV） | 48,010 B（`16.00×`，`maxAbsDiff = 0`） | FLAC-8：52,583 B（`14.61×`），比 FLAC-8 小 8.7% |
-| 12 条交错角色台词固实包（2,304,528 B WAV） | 固实 `.qaab` 57,535 B（`40.05×`） | 独立 `.qaa` 合计：155,025 B（`14.87×`），比独立文件合计小 62.9% |
+| 合成台词无损压缩（4 秒，768,044 B WAV） | 31,917 B（`24.06×`，`maxAbsDiff = 0`） | FLAC-8：52,583 B（`14.61×`），比 FLAC-8 小 39.3% |
+| 12 条交错角色台词固实包（2,304,528 B WAV） | 固实 `.qaab` 25,096 B（`91.83×`） | 独立 `.qaa` 合计：75,168 B（`30.66×`），比独立文件合计小 66.6% |
 | 空间 VBR `12:1`（约 128 kbps，3 秒母带） | `12.03×`（47,899 B），高频保持 `+0.10 dB`，HF LSD `10.20 dB`，ILD 误差 `0.10 dB` | HF LSD：MP3 `58.61 dB`、Vorbis `42.64 dB`、Opus `14.96 dB` |
 | 空间 VBR `16:1`（约 96 kbps，3 秒母带） | `16.04×`（35,913 B），高频保持 `+0.05 dB`，HF LSD `10.88 dB`，ILD 误差 `0.11 dB` | HF LSD：MP3 `64.48 dB`、Vorbis `42.64 dB`、Opus `15.72 dB` |
 | 空间 VBR `24:1`（约 64 kbps，3 秒母带） | `24.11×`（23,890 B），高频保持 `+0.06 dB`，HF LSD `11.91 dB` | MP3：`-91.61 dB` 低通截止（`83.20 dB` LSD） |
 
-固实包样本由 4 种合成波形各重复 3 次组成。运行 `pnpm run bench --high-compression` 时，固实包为 8,167 B，4 秒单轨为 39,927 B。实际收益取决于素材的周期性和重复程度。
+固实包样本由 4 种合成波形各重复 3 次组成。运行 `pnpm run bench --high-compression` 时，固实包为 8,167 B，4 秒单轨为 31,737 B。实际收益取决于素材的周期性和重复程度。
 
 ## 命令行与本地验证
 
 ```sh
 # CLI 工具（native/src/bin/quaaudio.rs）
-quaaudio encode input.wav -o output.qaa                  # 默认频谱无损编码
+quaaudio encode input.wav -o output.qaa                  # 默认无损编码
 quaaudio encode input.wav -o output.qaa --lossy --ratio 12
 quaaudio bank ./assets/audio -o ./dist/audio.qaab
 quaaudio info ./dist/audio.qaab

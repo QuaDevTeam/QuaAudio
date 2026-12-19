@@ -11,7 +11,7 @@ QuaAudio (`@quajs/quaaudio` / `quaaudio`) is an original cleanroom audio codec a
 
 The encoder accepts raw PCM, WAV, or `ffmpeg`-decoded source audio (`.ogg` / `.mp3` / `.flac` / `.m4a`) in two modes:
 
-- Spectral Lossless (default, `mode: 'lossless'`): uses Q24 fixed-point `IntMDCT` and 6-stage silence and redundancy elision for bit-exact PCM recovery.
+- Lossless (default, `mode: 'lossless'`): adaptive linear prediction and context-modeled rANS restore 8/16/24/32-bit integer and 32-bit float PCM bit-exactly at any sample rate.
 - Perceptual Spatial VBR (`mode: 'lossy'`, `targetRatio`): combines full-band MDCT, Bark/Terhardt masking, and `QAA-Spatial` binaural coding to hit a target compression ratio.
 
 Outputs are packaged into two container levels: standalone seekable `.qaa` tracks (`QAA1`, 64-frame clusters of ~1.36s at 48 kHz split into `meta`/`quot`/`micro` solid streams), and cross-track `.qaab` solid banks (32-band Bark TSP ordering with a shared LBG envelope codebook and 1 MiB compression window) paired with compact `QAAR` pointer stubs.
@@ -22,7 +22,7 @@ Outputs are packaged into two container levels: standalone seekable `.qaa` track
 | --- | --- | --- | --- |
 | Voice lines, SFX, short cues | Solid `.qaab` + `QAAR` stub | Acoustic TSP clustering, shared LBG codebook, 1 MiB cross-track dictionary | Default bundling path for clips `< 15s` in Quack bundles |
 | Long background music (BGM) | Standalone `.qaa` (lossless or VBR) | `O(1)`-memory `QaaStreamDecoder`, `O(log C)` sample-accurate seeking | Tracks `>= 15s` to avoid decompressing an entire multi-track chunk |
-| Archival & bit-exact playback | `.qaa` Spectral Lossless (default) | 3-shear `IntMDCT` + pre-emphasis / `LPC-8` competition, `maxAbsDiff = 0` | Bit-exact determinism across `x86_64`, `aarch64`, and `wasm32` |
+| Archival & bit-exact playback | `.qaa` Lossless (default) | Adaptive-block LPC (order <= 32) + stereo decorrelation + context-modeled rANS, `maxAbsDiff = 0` | Bit-exact determinism across `x86_64`, `aarch64`, and `wasm32` |
 | Strict bundle size budgets | `.qaa` Perceptual Spatial VBR | Full Nyquist bandwidth, HF restoration, `QAA-Spatial` stereo width | Ratio-targeted builds (`12:1`, `16:1`, `24:1`, etc.) |
 
 You can also decode and listen to Lossless `.qaa`, Spatial VBR `12×`, and a 4-track `.qaab` solid bank directly in browser WebAssembly on the [landing page](/en).
@@ -38,7 +38,7 @@ You can also decode and listen to Lossless `.qaa`, Spatial VBR `12×`, and a 4-t
 
 ### Internals, benchmarks & reference
 
-- [DSP & Cleanroom IP](/docs/en/codec): Reversible 3-shear `IntMDCT`, multi-stage redundancy elision, `QAA-Spatial` binaural coding, 3-stream Lazy LZ77 + rANS, and mathematical provenance (`CLEANROOM.md`).
+- [DSP & Cleanroom IP](/docs/en/codec): Time-domain lossless coding, the version 1 `IntMDCT` coder, `QAA-Spatial` binaural coding, 3-stream Lazy LZ77 + rANS, and mathematical provenance (`CLEANROOM.md`).
 - [Benchmarks](/docs/en/benchmarks): Measured results at 48 kHz stereo against FLAC-8, MP3 (LAME), Ogg Vorbis, and Opus, plus instructions for running `pnpm run bench`.
 - [Container specifications](/docs/en/formats): Byte-accurate layouts for `QAA1`, `QAAB`, and `QAAR` along with registered MIME types.
 - [API Reference](/docs/en/api): Complete symbol documentation for [TypeScript](/docs/en/api/typescript) and [Rust](/docs/en/api/rust).

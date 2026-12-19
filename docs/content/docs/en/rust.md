@@ -30,7 +30,7 @@ use quaaudio::{
 };
 
 pub fn roundtrip_demo(pcm_i32: &[i32], pcm_f32: &[f32]) -> Result<(), QuaAudioError> {
-    // Spectral lossless with solid clusters enabled
+    // Lossless with solid clusters enabled
     let lossless = encode_lossless_qaa(pcm_i32, 2, 48_000, SamplePrecision::Int16, true)?;
     let dec = decode_qaa(&lossless)?;
     assert_eq!(dec.pcm_i32.as_deref(), Some(pcm_i32));
@@ -112,8 +112,9 @@ pub fn build_and_serve(clips: Vec<(String, Vec<i32>)>) -> Result<(), QuaAudioErr
 
 ## Native RIFF/WAVE helpers
 
-`quaaudio::wav` provides zero-dependency WAV parsing and serialization for `Int8`, `Int16`, `Int24`, `Int32` (scaled to 24-bit), and `Float32`, including `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`):
+`quaaudio::wav` provides zero-dependency WAV parsing and serialization for `Int8`, `Int16`, `Int24`, `Int32`, and `Float32`, including `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`):
 
-- `parse_wav(&bytes)` populates both precision-scaled `pcm_i32` and normalized `pcm_f32`.
-- `write_wav_exact(...)` preserves integer precision or writes IEEE Float32 (`fmt_tag = 3`).
+- `parse_wav(&bytes)` populates both exact `pcm_i32` (IEEE-754 bit patterns for `Float32`) and normalized `pcm_f32`.
+- `write_wav_exact(...)` writes the exact samples back in their original format, or IEEE Float32 (`fmt_tag = 3`).
+- `encode_wav_lossless(&bytes, level)` and `decode_qaa_to_wav(&bytes)` round-trip a WAV file bit-exactly.
 - `write_wav_pcm16(...)` emits standard 16-bit PCM WAV for legacy audio sinks.

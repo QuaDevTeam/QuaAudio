@@ -22,8 +22,8 @@ All three containers use little-endian encoding and LEB128 varints, and their he
 | Byte range | Size | Type | Field | Description |
 | --- | --- | --- | --- | --- |
 | `0..4` | 4 B | `[u8; 4]` | `magic` | ASCII `"QAA1"` |
-| `4` | 1 B | `u8` | `version` | Container version (`1`) |
-| `5` | 1 B | `u8` | `flags` | `bit 0`: `1` = `LossyVbr`, `0` = `Lossless`; `bit 1`: `solid_clusters`; `bits 2..3`: precision (`0=Int8, 1=Int16, 2=Int24, 3=Float32`) |
+| `4` | 1 B | `u8` | `version` | Container version: `2` for lossless files and `Int32` precision, `1` otherwise. Decoders accept `1` and `2` |
+| `5` | 1 B | `u8` | `flags` | `bit 0`: `1` = `LossyVbr`, `0` = `Lossless`; `bit 1`: `solid_clusters`; `bits 2..4`: precision (`0=Int8, 1=Int16, 2=Int24, 3=Float32, 4=Int32`) |
 | `6` | 1 B | `u8` | `channels` | Channel count (`1..=8`) |
 | `7` | 1 B | `u8` | `reserved` | Zero byte |
 | `8..12` | 4 B | `u32 LE` | `sample_rate` | Sample rate in Hz (`1..=768000`) |
@@ -33,7 +33,7 @@ All three containers use little-endian encoding and LEB128 varints, and their he
 | `36..40` | 4 B | `u32 LE` | `mode_param` | `0` for lossless; `target_ratio * 100` for lossy VBR (e.g., `1200` = `12.00x`) |
 | `40..42` | 2 B | `u16 LE` | `cluster_frames` | MDCT frames per cluster (default `64` = `65,536` samples) |
 | `42..44` | 2 B | `u16 LE` | `reserved2` | Zero-padded |
-| `44..48` | 4 B | `u32 LE` | `audio_crc32` | IEEE 802.3 CRC-32 over raw `i32` interleaved PCM samples |
+| `44..48` | 4 B | `u32 LE` | `audio_crc32` | IEEE 802.3 CRC-32 over raw `i32` interleaved PCM samples (IEEE-754 bit patterns for version 2 `Float32`) |
 
 ### Cluster seek table & payloads
 
@@ -44,14 +44,27 @@ Immediately following the 48-byte header:
    - `sample_offset` (`u64 LE`)
    - `sample_count` (`u32 LE`)
    - `compressed_size` (`u32 LE`)
-   - `flags` (`u32 LE`, e.g., all-zero cluster `0x01`, M/S stereo `0x02`)
+   - `flags` (`u32 LE`: all-zero cluster `0x01`, version 1 M/S stereo `0x02`, time-domain cluster `0x04`)
 3. Contiguous cluster payload blocks.
+
+Version 1 lossless `Float32` files stored float input as 24-bit integers; decoders convert them to IEEE-754 bit patterns after the CRC check, so every lossless `Float32` buffer has the same meaning.
+
+### Time-domain lossless cluster payload (`0x04`)
+
+| Field | Encoding | Contents |
+| --- | --- | --- |
+| `flags` | `u8` | `bits 0..1`: stereo mode (`0=L/R, 1=M/S, 2=L/S, 3=R/S`); `bit 2`: float layer present |
+| `pre_shift` | `u8` | Wasted bits shared by all channels |
+| Float layer | `u8` max exponent, `u8` flags, varint length, bytes | Only for `Float32`: escaped specials and raw low mantissa bits |
+| Side info | varint length + bitstream | Channel kinds (zero, constant, LPC), per-channel shift and initial context, context map, rANS code lengths, and LPC blocks (size, order, precision shift, Rice-coded coefficients, 32-bit flag) |
+| rANS words | varint length + `u16 LE` words | Residual tokens from two interleaved rANS states per channel |
+| Raw bits | rest of the payload | Low-order residual bits, read forward |
 
 ## `.qaab` solid audio bank (`QAAB`)
 
 | Region | Encoding | Contents |
 | --- | --- | --- |
-| Header (8 B) | Fixed | `QAAB` (4 B) + `version = 1` (1 B) + `flags` (1 B, `bit 0 = 1` when shared 256-entry LBG codebook is present) + `reserved` (2 B) |
+| Header (8 B) | Fixed | `QAAB` (4 B) + `version` (1 B: `2` when the bank holds lossless or `Int32` tracks, otherwise `1`) + `flags` (1 B, `bit 0 = 1` when shared 256-entry LBG codebook is present) + `reserved` (2 B) |
 | LBG codebook (optional) | Varint length + `solid_compress` | Flattened `256 × 32` byte spectral envelope codebook |
 | Directory (`dir`) | Varint length + `solid_compress` | Chunk stream sizes `[s0, s1, s2, raw_rem]`, TSP-ordered track metadata, and per-cluster byte spans |
 | Solid chunks | Concatenated stream blocks | For each chunk: `comp_s0` (`meta`/`ctrl`), `comp_s1` (`quot`), `comp_s2` (`micro`), and `raw_remainders` |
@@ -62,9 +75,9 @@ Immediately following the 48-byte header:
 | Byte range | Size | Type | Field | Description |
 | --- | --- | --- | --- | --- |
 | `0..4` | 4 B | `[u8; 4]` | `magic` | ASCII `"QAAR"` |
-| `4` | 1 B | `u8` | `version` | Version (`1`) |
+| `4` | 1 B | `u8` | `version` | Version (`2` for `Int32` precision, otherwise `1`) |
 | `5` | 1 B | `u8` | `channels` | Channel count |
-| `6` | 1 B | `u8` | `precision` | Precision code (`0..3`) |
+| `6` | 1 B | `u8` | `precision` | Precision code (`0..4`, as in the `.qaa` header) |
 | `7` | 1 B | `u8` | `reserved` | Zero byte |
 | `8..12` | 4 B | `u32 LE` | `sample_rate` | Sample rate in Hz |
 | `12..20` | 8 B | `u64 LE` | `total_samples` | Total frames per channel |

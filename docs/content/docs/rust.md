@@ -30,7 +30,7 @@ use quaaudio::{
 };
 
 pub fn roundtrip_demo(pcm_i32: &[i32], pcm_f32: &[f32]) -> Result<(), QuaAudioError> {
-    // 频谱无损编码（启用帧簇固实压缩 solid_clusters = true）
+    // 无损编码（启用帧簇固实压缩 solid_clusters = true）
     let lossless = encode_lossless_qaa(pcm_i32, 2, 48_000, SamplePrecision::Int16, true)?;
     let dec = decode_qaa(&lossless)?;
     assert_eq!(dec.pcm_i32.as_deref(), Some(pcm_i32));
@@ -114,8 +114,9 @@ pub fn build_and_serve(clips: Vec<(String, Vec<i32>)>) -> Result<(), QuaAudioErr
 
 ## 原生 WAV 读写工具
 
-`quaaudio::wav` 模块内置零依赖的 RIFF/WAVE 解析与写出实现，支持 `Int8`、`Int16`、`Int24`、`Int32`（保留 24-bit 有效动态范围）及 `Float32` 格式（含 `WAVE_FORMAT_EXTENSIBLE 0xFFFE`）：
+`quaaudio::wav` 模块内置零依赖的 RIFF/WAVE 解析与写出实现，支持 `Int8`、`Int16`、`Int24`、`Int32` 及 `Float32` 格式（含 `WAVE_FORMAT_EXTENSIBLE 0xFFFE`）：
 
-- `parse_wav(&bytes) -> Result<WavData, QuaAudioError>`：同时生成对齐精度的 `pcm_i32` 与归一化 `pcm_f32`。
-- `write_wav_exact(sample_rate, channels, precision, pcm_i32, pcm_f32) -> Vec<u8>`：按原始精度写回 RIFF/WAVE（含 IEEE Float32 标签 `3`）。
+- `parse_wav(&bytes) -> Result<WavData, QuaAudioError>`：同时生成精确的 `pcm_i32`（`Float32` 为 IEEE-754 位模式）与归一化 `pcm_f32`。
+- `write_wav_exact(sample_rate, channels, precision, pcm_i32, pcm_f32) -> Vec<u8>`：按原始格式逐比特写回 RIFF/WAVE（含 IEEE Float32 标签 `3`）。
+- `encode_wav_lossless(&bytes, level)` 与 `decode_qaa_to_wav(&bytes)`：WAV 文件逐比特往返。
 - `write_wav_pcm16(...) -> Vec<u8>`：输出标准 16-bit PCM WAV，方便对接只支持 16-bit WAV 的外部音频后端。

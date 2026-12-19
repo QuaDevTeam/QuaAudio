@@ -30,12 +30,12 @@ pnpm add @quajs/quaaudio
 
 ### 编码原始 PCM 缓冲区
 
-`encodePcmToQuaAudio` 支持 `Int16Array`、`Int32Array` 与归一化到 `[-1, 1]` 的 `Float32Array` 交错采样，默认开启频谱无损与帧簇固实压缩（`solid: true`）。无损模式下传入 `Int32Array` 且未指定 `precision` 时默认按 `'int24'` 处理，传入 `Int16Array` 时自动采用 `'int16'`。
+`encodePcmToQuaAudio` 支持 `Int16Array`、`Int32Array` 与 `Float32Array` 交错采样，默认采用无损模式并逐比特还原输入。未指定 `precision` 时，`Int16Array` 采用 `'int16'`，`Int32Array` 采用 `'int24'`，无损模式下的 `Float32Array` 采用 `'float32'`，保留每个浮点数的位模式（包括 `NaN`、无穷与 `-0`）。完整 32-bit 整数请使用 `'int32'`。为 `Float32Array` 指定整数 `precision` 时，会先把 `[-1, 1]` 量化到该位深。`encodeWavToQuaAudio` 保持 WAV 自身的格式：8/16/24/32-bit 整数或 32-bit 浮点。
 
 ```ts
 import { decodeQuaAudio, encodePcmToQuaAudio } from '@quajs/quaaudio'
 
-// 默认启用频谱无损（16-bit / 24-bit 逐比特还原）
+// 默认无损（逐比特还原）
 const losslessQaa = await encodePcmToQuaAudio(pcmInt16, {
   sampleRate: 48000,
   channels: 2,
@@ -51,7 +51,8 @@ const lossyQaa = await encodePcmToQuaAudio(pcmFloat32, {
 })
 
 const decoded = await decodeQuaAudio(losslessQaa)
-// 无损模式下 exactPcmI32 与原始整数采样完全一致（maxAbsDiff === 0）
+// 无损模式下 exactPcmI32 与原始采样完全一致（'float32' 为 IEEE-754 位模式）；
+// encodeDecodedToWav 按原始格式写回 WAV
 ```
 
 ### 直接编码 WAV 与构建固实包

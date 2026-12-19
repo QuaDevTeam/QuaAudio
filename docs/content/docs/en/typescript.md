@@ -30,12 +30,12 @@ Set `compressionLevel: 'high'` on `encodePcmToQuaAudio` or `encodeWavToQuaAudio`
 
 ### Encoding raw PCM arrays
 
-`encodePcmToQuaAudio` accepts `Int16Array`, `Int32Array`, or `Float32Array` interleaved samples normalized to `[-1, 1]`. Lossless spectral compression with solid frame clusters (`solid: true`) is enabled by default. When encoding an `Int32Array` in lossless mode without specifying `precision`, it defaults to `'int24'`; `Int16Array` inputs select `'int16'`.
+`encodePcmToQuaAudio` accepts interleaved `Int16Array`, `Int32Array`, or `Float32Array` samples. Lossless mode is the default and restores the input bit for bit. Without `precision`, `Int16Array` input selects `'int16'`, `Int32Array` selects `'int24'`, and lossless `Float32Array` input selects `'float32'`, which keeps every float bit pattern (including `NaN`, infinities, and `-0`). Use `'int32'` for full 32-bit integers. Requesting an integer `precision` for `Float32Array` input quantizes `[-1, 1]` to that bit depth first. `encodeWavToQuaAudio` keeps the WAV's own format: 8/16/24/32-bit integer or 32-bit float.
 
 ```ts
 import { decodeQuaAudio, encodePcmToQuaAudio } from '@quajs/quaaudio'
 
-// Default: deterministic spectral lossless (bit-exact integer recovery)
+// Default: lossless (bit-exact recovery)
 const losslessQaa = await encodePcmToQuaAudio(pcmInt16, {
   sampleRate: 48000,
   channels: 2,
@@ -51,7 +51,8 @@ const lossyQaa = await encodePcmToQuaAudio(pcmFloat32, {
 })
 
 const decoded = await decodeQuaAudio(losslessQaa)
-// Lossless decodes also expose exact integer PCM in decoded.exactPcmI32
+// Lossless decodes also expose exact samples in decoded.exactPcmI32
+// (IEEE-754 bit patterns for 'float32'); encodeDecodedToWav writes the original format
 ```
 
 ### Encoding WAV files and solid banks

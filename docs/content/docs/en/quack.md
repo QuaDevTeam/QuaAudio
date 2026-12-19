@@ -16,7 +16,7 @@ export default defineConfig({
   source: './assets',
   output: './dist/game.qpk',
   format: 'qpk',
-  // Default: spectral lossless + cross-track .qaab solid banks with QAAR pointers
+  // Default: lossless + cross-track .qaab solid banks with QAAR pointers
   solidAudio: true,
   // Or configure perceptual spatial VBR with a target compression ratio:
   // solidAudio: { mode: 'lossy', targetRatio: 12 },

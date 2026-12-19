@@ -15,28 +15,28 @@ pnpm run bench --high-compression
 
 ## Comparing encoder levels
 
-The tables below use `standard`. The reference column comes from rerunning `c32002d` with the same input and toolchain (macOS arm64, Node 26.13.1, FFmpeg 9.0.2, SIMD128 WASM). Each cell reports bytes.
+The tables below use `standard`. The reference columns come from rerunning `041092a` (container version 1) with the same input and toolchain (macOS arm64, SIMD128 WASM). Each cell reports bytes.
 
-| Fixture | Reference | Standard | High |
-| --- | ---: | ---: | ---: |
-| 4s lossless | 48,010 | 48,010 | 39,927 |
-| 12 standalone lossless files | 155,025 | 155,025 | 27,657 |
-| 12-track solid bank | 75,714 | 57,535 | 8,167 |
-| VBR 12× | 47,899 | 47,899 | 47,336 |
-| VBR 16× | 36,549 | 35,913 | 35,913 |
-| VBR 24× | 23,890 | 23,890 | 23,482 |
+| Fixture | Reference Standard | Reference High | Standard | High |
+| --- | ---: | ---: | ---: | ---: |
+| 4s lossless | 48,010 | 39,927 | 31,917 | 31,737 |
+| 12 standalone lossless files | 155,025 | 27,657 | 75,168 | 27,657 |
+| 12-track solid bank | 57,535 | 8,167 | 25,096 | 8,167 |
+| VBR 12× | 47,899 | 47,336 | 47,899 | 47,336 |
+| VBR 16× | 35,913 | 35,913 | 35,913 | 35,913 |
+| VBR 24× | 23,890 | 23,482 | 23,890 | 23,482 |
 
-Both levels produced identical PCM to the reference for each fixture. Standard accepts VBR savings only when both byte-budget error and ratio error stay level or improve. High spends extra encoding time on lossless prediction and can overshoot VBR targets. The actual ratios here were 12.17×, 16.04× and 24.53×. The comparison codecs use bitrates derived from each run’s QAA size.
+Both levels produced identical PCM to the reference for each fixture. The 12 lossless clips are pure periodic tones; at High the version 1 spectral coder still wins on them and is kept per cluster. Standard accepts VBR savings only when both byte-budget error and ratio error stay level or improve. High spends extra encoding time on lossless prediction and can overshoot VBR targets. The actual ratios here were 12.17×, 16.04× and 24.53×. The comparison codecs use bitrates derived from each run’s QAA size.
 
-To check a separate build, append `--baseline=../reference/dist/index.js` to either benchmark command. It checks complete file sizes, old and new decoder compatibility, every bank key, bit-exact decoded PCM and standard VBR target accuracy.
+To check a separate build, append `--baseline=../reference/dist/index.js` to either benchmark command. It checks complete file sizes, old and new decoder compatibility, every bank key, bit-exact decoded PCM and standard VBR target accuracy. Old decoders are only run on new files whose container version did not change: lossless files moved to version 2, lossy files stay at version 1.
 
-## Spectral lossless & `.qaab` solid banks
+## Lossless & `.qaab` solid banks
 
 ### Single-track lossless vs. FLAC-8 (4s synthetic 48 kHz stereo dialogue)
 
 | Encoder | Source WAV | Encoded bytes | Ratio | `maxAbsDiff` | Delta vs. FLAC-8 |
 | --- | --- | --- | --- | --- | --- |
-| QuaAudio Lossless (`.qaa`) | 768,044 B | 48,010 B | 16.00× | 0 (bit-exact) | 8.7% smaller |
+| QuaAudio Lossless (`.qaa`) | 768,044 B | 31,917 B | 24.06× | 0 (bit-exact) | 39.3% smaller |
 | FLAC (`-compression_level 8`) | 768,044 B | 52,583 B | 14.61× | 0 | Baseline |
 
 ### 12-clip interleaved character solid bank (12 × 1s 48 kHz stereo)
@@ -45,8 +45,8 @@ The 12 WAV files contain four synthetic waveforms repeated three times each. Ide
 
 | Layout | Total WAV | Encoded bytes | Ratio | Delta vs. separate |
 | --- | --- | --- | --- | --- |
-| Sum of 12 separate `.qaa` files | 2,304,528 B | 155,025 B | 14.87× | Baseline |
-| Solid `.qaab` audio bank | 2,304,528 B | 57,535 B | 40.05× | 62.9% smaller |
+| Sum of 12 separate `.qaa` files | 2,304,528 B | 75,168 B | 30.66× | Baseline |
+| Solid `.qaab` audio bank | 2,304,528 B | 25,096 B | 91.83× | 66.6% smaller |
 
 ## Perceptual Spatial VBR vs. MP3, Vorbis & Opus (3s 48 kHz stereo master)
 
