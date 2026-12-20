@@ -75,7 +75,7 @@ impl QaaStreamDecoder {
             pos += c_len;
         }
 
-        let lossy_tail = if matches!(header.mode, CodecMode::LossyVbr { .. }) {
+        let lossy_tail = if header.mode.is_lossy() {
             vec![vec![0.0f32; FRAME_SAMPLES]; ch]
         } else {
             Vec::new()
@@ -124,7 +124,7 @@ impl QaaStreamDecoder {
             return Ok(());
         }
 
-        if matches!(self.header.mode, CodecMode::LossyVbr { .. }) {
+        if self.header.mode.is_lossy() {
             let target_c = self.find_lossy_cluster_for_sample(clamped);
             if Some(target_c) == self.decoded_cluster_idx {
                 return Ok(());
@@ -194,7 +194,7 @@ impl QaaStreamDecoder {
                         let c_idx = self.find_lossless_cluster_for_sample(self.sample_cursor);
                         self.decode_lossless_cluster_idx(c_idx)?;
                     }
-                    CodecMode::LossyVbr { .. } => {
+                    CodecMode::LossyVbr { .. } | CodecMode::LossyQuality { .. } => {
                         let c_idx = self.find_lossy_cluster_for_sample(self.sample_cursor);
                         if c_idx < self.lossy_next_cluster || c_idx > self.lossy_next_cluster + 1 {
                             for ch_tail in &mut self.lossy_tail {
@@ -349,6 +349,7 @@ impl QaaStreamDecoder {
             }
             let rem_bytes = &payload[p..p + rem_len];
             decode_lossy_cluster_with_offset(
+                entry.flags,
                 &streams[0],
                 &streams[1],
                 &streams[2],

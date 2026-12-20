@@ -7,18 +7,18 @@ use std::process::{Command, ExitCode};
 
 use quaaudio::{
     build_solid_bank_with_level, decode_bank_track, decode_qaa, encode_lossless_qaa_with_level,
-    encode_lossy_vbr_qaa_with_level, is_qaa, is_qaab, list_solid_bank, parse_wav, write_wav_exact,
-    BankTrackInput, CodecMode, CompressionLevel, QaaHeader, QuaAudioError, SamplePrecision,
-    WavData, DEFAULT_SOLID_CHUNK_BUDGET,
+    encode_lossy_quality_qaa_with_level, encode_lossy_vbr_qaa_with_level, is_qaa, is_qaab,
+    list_solid_bank, parse_wav, write_wav_exact, BankTrackInput, CodecMode, CompressionLevel,
+    QaaHeader, QuaAudioError, SamplePrecision, WavData, DEFAULT_SOLID_CHUNK_BUDGET,
 };
 
 fn print_usage() {
     eprintln!(
         "QuaAudio Cleanroom Codec & Solid Bank Tool v0.1.0\n\
          Usage:\n  \
-           quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N>] [--high-compression] [--no-solid]\n  \
+           quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N> | --quality <0..1>] [--high-compression] [--no-solid]\n  \
            quaaudio decode <input.qaa> -o <output.wav>\n  \
-           quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N>] [--high-compression]\n  \
+           quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N> | --quality <0..1>] [--high-compression]\n  \
            quaaudio extract <input.qaab> <track_key> -o <output.wav>\n  \
            quaaudio info <input.qaa|input.qaab>"
     );
@@ -123,6 +123,7 @@ fn run() -> Result<(), String> {
             let mut output: Option<PathBuf> = None;
             let mut lossy = false;
             let mut ratio = 8.0f32;
+            let mut quality: Option<f32> = None;
             let mut level = CompressionLevel::Standard;
             let mut solid = true;
 
@@ -133,16 +134,34 @@ fn run() -> Result<(), String> {
                         i += 1;
                         output = args.get(i).map(PathBuf::from);
                     }
-                    "--lossless" => lossy = false,
+                    "--lossless" => {
+                        lossy = false;
+                        quality = None;
+                    }
                     "--high-compression" => level = CompressionLevel::High,
                     "--lossy" | "--vbr" => lossy = true,
                     "--ratio" | "--target-ratio" => {
                         i += 1;
+                        lossy = true;
+                        quality = None;
                         ratio = args
                             .get(i)
                             .ok_or("missing value for --ratio")?
                             .parse::<f32>()
                             .map_err(|_| "invalid float for --ratio")?;
+                    }
+                    "-q" | "--quality" => {
+                        i += 1;
+                        lossy = true;
+                        let q = args
+                            .get(i)
+                            .ok_or("missing value for --quality")?
+                            .parse::<f32>()
+                            .map_err(|_| "invalid float for --quality")?;
+                        if !(0.0..=1.0).contains(&q) {
+                            return Err("--quality must be in [0.0, 1.0]".into());
+                        }
+                        quality = Some(q);
                     }
                     "--no-solid" => solid = false,
                     s if !s.starts_with('-') && input.is_none() => input = Some(PathBuf::from(s)),
@@ -158,7 +177,17 @@ fn run() -> Result<(), String> {
                 * (wav.channels as usize)
                 * wav.precision.bytes_per_sample();
 
-            let encoded = if lossy {
+            let encoded = if let Some(q) = quality {
+                encode_lossy_quality_qaa_with_level(
+                    &wav.pcm_f32,
+                    wav.channels,
+                    wav.sample_rate,
+                    wav.precision,
+                    q,
+                    solid,
+                    level,
+                )
+            } else if lossy {
                 encode_lossy_vbr_qaa_with_level(
                     &wav.pcm_f32,
                     wav.channels,
@@ -191,7 +220,9 @@ fn run() -> Result<(), String> {
                 "Encoded {} -> {} ({}) | PCM {} B -> {} B ({:.2}x compression)",
                 in_path.display(),
                 out_path.display(),
-                if lossy {
+                if let Some(q) = quality {
+                    format!("Lossy Constant-Q {q:.2}")
+                } else if lossy {
                     format!("Lossy VBR target {ratio:.2}x")
                 } else {
                     "Lossless".to_string()
@@ -249,6 +280,7 @@ fn run() -> Result<(), String> {
             let mut output: Option<PathBuf> = None;
             let mut lossy = false;
             let mut ratio = 8.0f32;
+            let mut quality: Option<f32> = None;
             let mut level = CompressionLevel::Standard;
             let mut i = 1;
             while i < args.len() {
@@ -257,16 +289,34 @@ fn run() -> Result<(), String> {
                         i += 1;
                         output = args.get(i).map(PathBuf::from);
                     }
-                    "--lossless" => lossy = false,
+                    "--lossless" => {
+                        lossy = false;
+                        quality = None;
+                    }
                     "--high-compression" => level = CompressionLevel::High,
                     "--lossy" | "--vbr" => lossy = true,
                     "--ratio" | "--target-ratio" => {
                         i += 1;
+                        lossy = true;
+                        quality = None;
                         ratio = args
                             .get(i)
                             .ok_or("missing value for --ratio")?
                             .parse::<f32>()
                             .map_err(|_| "invalid float for --ratio")?;
+                    }
+                    "-q" | "--quality" => {
+                        i += 1;
+                        lossy = true;
+                        let q = args
+                            .get(i)
+                            .ok_or("missing value for --quality")?
+                            .parse::<f32>()
+                            .map_err(|_| "invalid float for --quality")?;
+                        if !(0.0..=1.0).contains(&q) {
+                            return Err("--quality must be in [0.0, 1.0]".into());
+                        }
+                        quality = Some(q);
                     }
                     s if !s.starts_with('-') => sources.push(PathBuf::from(s)),
                     other => return Err(format!("unknown argument: {other}")),
@@ -293,7 +343,11 @@ fn run() -> Result<(), String> {
                 return Err("no audio files found to build bank".into());
             }
 
-            let mode = if lossy {
+            let mode = if let Some(q) = quality {
+                CodecMode::LossyQuality {
+                    quality_x1000: (q.clamp(0.0, 1.0) * 1000.0).round() as u16,
+                }
+            } else if lossy {
                 CodecMode::LossyVbr {
                     target_ratio_x100: (ratio * 100.0).round() as u32,
                 }

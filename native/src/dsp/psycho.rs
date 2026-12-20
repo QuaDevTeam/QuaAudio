@@ -61,7 +61,7 @@ pub fn detect_transient_in_lookahead(pcm_2048: &[f32]) -> bool {
 
     let mut running_avg = energies[0];
     for &e in &energies[1..num_subs] {
-        if e > 9.5 * running_avg && e > 1e-4 * (sub_len as f32) {
+        if e > 15.0 * running_avg && e > 4e-4 * (sub_len as f32) {
             return true;
         }
         running_avg = 0.65 * running_avg + 0.35 * e;
@@ -513,10 +513,12 @@ unsafe fn band_tonality_stats_avx2(bins: &[f32]) -> (f32, f32, f32) {
 /// to avoid recomputing transcendental ATH/Bark weights on every frame.
 #[derive(Clone, Copy)]
 pub(crate) struct BandPsychoGeom {
-    num_bands: usize,
-    centers_freq: [f32; NUM_BANDS],
-    centers_bark: [f32; NUM_BANDS],
-    ath_db: [f32; NUM_BANDS],
+    pub(crate) num_bands: usize,
+    pub(crate) centers_freq: [f32; NUM_BANDS],
+    pub(crate) centers_bark: [f32; NUM_BANDS],
+    pub(crate) ath_db: [f32; NUM_BANDS],
+    pub(crate) width_norm_db: [f32; NUM_BANDS],
+    pub(crate) abs_ath_dbfs: [f32; NUM_BANDS],
 }
 
 impl BandPsychoGeom {
@@ -527,18 +529,115 @@ impl BandPsychoGeom {
         let mut centers_freq = [0.0f32; NUM_BANDS];
         let mut centers_bark = [0.0f32; NUM_BANDS];
         let mut ath_db = [0.0f32; NUM_BANDS];
+        let mut width_norm_db = [0.0f32; NUM_BANDS];
+        let mut abs_ath_dbfs = [-90.0f32; NUM_BANDS];
         for b in 0..num_bands {
             let mid_bin = 0.5 * (band_edges[b] + band_edges[b + 1]) as f32;
             let freq = mid_bin * inv_bins;
             centers_freq[b] = freq;
             centers_bark[b] = freq_to_bark(freq);
             ath_db[b] = perceptual_hearing_weight_db(freq);
+            let width = (band_edges[b + 1] - band_edges[b]).max(1) as f32;
+            width_norm_db[b] = 10.0 * (width / (total_bins.max(1) as f32)).log10();
+            let fk = (freq.max(30.0) * 0.001).min(24.0);
+            let terhardt_spl = 3.64 * fk.powf(-0.8)
+                - 6.5 * (-0.6 * (fk - 3.3).powi(2)).exp()
+                + 1e-3 * fk.powi(4);
+            let max_spl = if fk < 1.0 { 18.0 } else { 50.0 };
+            abs_ath_dbfs[b] = terhardt_spl.clamp(-6.5, max_spl) - 88.0;
         }
         Self {
             num_bands,
             centers_freq,
             centers_bark,
             ath_db,
+            width_norm_db,
+            abs_ath_dbfs,
+        }
+    }
+
+    /// V2 Physical Parseval critical-band dBFS joint M/S water-filling masking model.
+    /// Outputs base per-bin quantization step in dB (`step_db_out[b]`), before adding `global_q_db`.
+    #[inline]
+    pub(crate) fn compute_joint_step_db_into(
+        &self,
+        mid_rms_q: &[u8],
+        side_rms_q: Option<&[u8]>,
+        post_mask_db: &mut [f32],
+        decay_db: f32,
+        step_db_out: &mut [f32],
+    ) {
+        let num_bands = self.num_bands;
+        let mut band_e_dbfs = [-120.0f32; NUM_BANDS];
+        let mut masker_base = [-1e9f32; NUM_BANDS];
+        let mut up_slope = [0.0f32; NUM_BANDS];
+
+        for m in 0..num_bands {
+            let qm = mid_rms_q[m];
+            let qs = side_rms_q.map_or(0, |s| s[m]);
+            if qm != 0 || qs != 0 {
+                let rm = dequantize_band_rms(qm);
+                let rs = dequantize_band_rms(qs);
+                let e_sq = (rm * rm + rs * rs).max(1e-16);
+                band_e_dbfs[m] = 10.0 * e_sq.log10() + self.width_norm_db[m];
+            }
+        }
+
+        for m in 0..num_bands {
+            let e_dbfs = band_e_dbfs[m];
+            if e_dbfs > -119.0 {
+                let left_e = if m > 0 { band_e_dbfs[m - 1] } else { e_dbfs };
+                let right_e = if m + 1 < num_bands {
+                    band_e_dbfs[m + 1]
+                } else {
+                    e_dbfs
+                };
+                let prominence = (e_dbfs - 0.5 * (left_e + right_e)).clamp(0.0, 12.0);
+                let masker_drop = 18.5 + 0.55 * prominence;
+                masker_base[m] = e_dbfs - masker_drop;
+                up_slope[m] = -24.0 + 0.12 * (e_dbfs + 65.0).clamp(0.0, 50.0);
+            }
+        }
+
+        for b in 0..num_bands {
+            let qm = mid_rms_q[b];
+            let qs = side_rms_q.map_or(0, |s| s[b]);
+            if qm == 0 && qs == 0 {
+                step_db_out[b] = 40.0;
+                post_mask_db[b] = (post_mask_db[b] - decay_db).max(-120.0);
+                continue;
+            }
+
+            let zb = self.centers_bark[b];
+            let mut masked_e = max_zwicker_spread(
+                zb,
+                &self.centers_bark[..num_bands],
+                &masker_base[..num_bands],
+                &up_slope[..num_bands],
+            );
+
+            if self.centers_freq[b] < 10_000.0 {
+                let temp_mask = post_mask_db[b] - decay_db - 12.0;
+                if temp_mask > masked_e {
+                    masked_e = temp_mask;
+                }
+            }
+            post_mask_db[b] = (post_mask_db[b] - decay_db).max(band_e_dbfs[b]);
+
+            if self.abs_ath_dbfs[b] > masked_e {
+                masked_e = self.abs_ath_dbfs[b];
+            }
+
+            let f = self.centers_freq[b];
+            let hf_tilt_db = if f <= 3500.0 {
+                0.0
+            } else {
+                (9.5 * ((f / 3500.0).log2() / 2.6)).clamp(0.0, 10.5)
+            };
+
+            let pure_wf_bin_db = masked_e - self.width_norm_db[b] + hf_tilt_db;
+            let sig_bin_db = band_e_dbfs[b] - self.width_norm_db[b] - 18.0 + 0.5 * hf_tilt_db;
+            step_db_out[b] = 0.88 * pure_wf_bin_db + 0.12 * sig_bin_db + 5.0;
         }
     }
 

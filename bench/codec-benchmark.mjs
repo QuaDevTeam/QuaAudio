@@ -151,9 +151,11 @@ function measureHighFreqAndSpatialMetrics(orig, test, sampleRate = 48000) {
   const hfRetentionDb = 10 * Math.log10(sumTestHf / sumOrigHf)
   const hfLsdDb = Math.sqrt(lsdSqSum / Math.max(1, lsdCount))
 
-  // Spatial metrics: ILD (10*log10(E_L / E_R)) and Interaural Coherence IC = <L,R>/sqrt(E_L*E_R)
+  // Spatial metrics: ILD (10*log10(E_L / E_R)) and Interaural Coherence IC = <L,R>/sqrt(E_L*E_R),
+  // plus full-band aligned SNR!
   let oEL = 0, oER = 0, oLR = 0
   let tEL = 0, tER = 0, tLR = 0
+  let errSq = 0
   for (let i = 8192; i < totalFrames - 8192; i++) {
     const oL = orig[i * 2]
     const oR = orig[i * 2 + 1]
@@ -167,13 +169,16 @@ function measureHighFreqAndSpatialMetrics(orig, test, sampleRate = 48000) {
     tEL += tL * tL
     tER += tR * tR
     tLR += tL * tR
+    errSq += (oL - tL) * (oL - tL) + (oR - tR) * (oR - tR)
   }
   const origIldDb = 10 * Math.log10((oEL + 1e-12) / (oER + 1e-12))
   const testIldDb = 10 * Math.log10((tEL + 1e-12) / (tER + 1e-12))
   const origIc = oLR / Math.sqrt((oEL + 1e-12) * (oER + 1e-12))
   const testIc = tLR / Math.sqrt((tEL + 1e-12) * (tER + 1e-12))
+  const snrDb = 10 * Math.log10((oEL + oER + 1e-12) / (errSq + 1e-12))
 
   return {
+    snrDb,
     hfRetentionDb,
     hfLsdDb,
     ildErrorDb: Math.abs(testIldDb - origIldDb),
@@ -380,16 +385,16 @@ async function main() {
 
       console.log(`\n--- Target Ratio ${targetRatio}:1 (~${eqKbps} kbps equivalent) ---`)
       console.log(
-        `  QuaAudio VBR : ${(rawPcmBytes / qaaBytes.byteLength).toFixed(2)}x (${qaaBytes.byteLength} B) | 12-21.5kHz Retention: ${mQaa.hfRetentionDb >= 0 ? '+' : ''}${mQaa.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mQaa.hfLsdDb.toFixed(2)} dB | ILD err: ${mQaa.ildErrorDb.toFixed(2)} dB | IC err: ${mQaa.icError.toFixed(3)}`,
+        `  QuaAudio VBR : ${(rawPcmBytes / qaaBytes.byteLength).toFixed(2)}x (${qaaBytes.byteLength} B) | SNR: +${mQaa.snrDb.toFixed(2)} dB | 12-21.5kHz Retention: ${mQaa.hfRetentionDb >= 0 ? '+' : ''}${mQaa.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mQaa.hfLsdDb.toFixed(2)} dB | ILD err: ${mQaa.ildErrorDb.toFixed(2)} dB | IC err: ${mQaa.icError.toFixed(3)}`,
       )
       console.log(
-        `  MP3 (LAME)   : ${(rawPcmBytes / mp3Res.encodedSize).toFixed(2)}x (${mp3Res.encodedSize} B) | 12-21.5kHz Retention: ${mMp3.hfRetentionDb >= 0 ? '+' : ''}${mMp3.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mMp3.hfLsdDb.toFixed(2)} dB | ILD err: ${mMp3.ildErrorDb.toFixed(2)} dB | IC err: ${mMp3.icError.toFixed(3)}`,
+        `  MP3 (LAME)   : ${(rawPcmBytes / mp3Res.encodedSize).toFixed(2)}x (${mp3Res.encodedSize} B) | SNR: +${mMp3.snrDb.toFixed(2)} dB | 12-21.5kHz Retention: ${mMp3.hfRetentionDb >= 0 ? '+' : ''}${mMp3.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mMp3.hfLsdDb.toFixed(2)} dB | ILD err: ${mMp3.ildErrorDb.toFixed(2)} dB | IC err: ${mMp3.icError.toFixed(3)}`,
       )
       console.log(
-        `  Ogg (Vorbis) : ${(rawPcmBytes / oggRes.encodedSize).toFixed(2)}x (${oggRes.encodedSize} B) | 12-21.5kHz Retention: ${mOgg.hfRetentionDb >= 0 ? '+' : ''}${mOgg.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mOgg.hfLsdDb.toFixed(2)} dB | ILD err: ${mOgg.ildErrorDb.toFixed(2)} dB | IC err: ${mOgg.icError.toFixed(3)}`,
+        `  Ogg (Vorbis) : ${(rawPcmBytes / oggRes.encodedSize).toFixed(2)}x (${oggRes.encodedSize} B) | SNR: +${mOgg.snrDb.toFixed(2)} dB | 12-21.5kHz Retention: ${mOgg.hfRetentionDb >= 0 ? '+' : ''}${mOgg.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mOgg.hfLsdDb.toFixed(2)} dB | ILD err: ${mOgg.ildErrorDb.toFixed(2)} dB | IC err: ${mOgg.icError.toFixed(3)}`,
       )
       console.log(
-        `  Ogg (Opus)   : ${(rawPcmBytes / opusRes.encodedSize).toFixed(2)}x (${opusRes.encodedSize} B) | 12-21.5kHz Retention: ${mOpus.hfRetentionDb >= 0 ? '+' : ''}${mOpus.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mOpus.hfLsdDb.toFixed(2)} dB | ILD err: ${mOpus.ildErrorDb.toFixed(2)} dB | IC err: ${mOpus.icError.toFixed(3)}`,
+        `  Ogg (Opus)   : ${(rawPcmBytes / opusRes.encodedSize).toFixed(2)}x (${opusRes.encodedSize} B) | SNR: +${mOpus.snrDb.toFixed(2)} dB | 12-21.5kHz Retention: ${mOpus.hfRetentionDb >= 0 ? '+' : ''}${mOpus.hfRetentionDb.toFixed(2)} dB | HF LSD: ${mOpus.hfLsdDb.toFixed(2)} dB | ILD err: ${mOpus.ildErrorDb.toFixed(2)} dB | IC err: ${mOpus.icError.toFixed(3)}`,
       )
     }
     if (baseline)

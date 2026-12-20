@@ -10,8 +10,9 @@ use crate::decode_qaa;
 use crate::format::{CodecMode, QaaHeader};
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
 use crate::{
-    build_solid_bank_with_level, encode_lossless_qaa_with_level, encode_lossy_vbr_qaa_with_level,
-    BankTrackInput, CompressionLevel, SamplePrecision, DEFAULT_SOLID_CHUNK_BUDGET,
+    build_solid_bank_with_level, encode_lossless_qaa_with_level,
+    encode_lossy_quality_qaa_with_level, encode_lossy_vbr_qaa_with_level, BankTrackInput,
+    CompressionLevel, SamplePrecision, DEFAULT_SOLID_CHUNK_BUDGET,
 };
 use crate::{decode_qaa_planar_f32, interleaved_f32_to_planar, QaaStreamDecoder};
 
@@ -63,6 +64,7 @@ fn store_decoded_audio(dec: DecodedAudio) {
         st.mode = match dec.mode {
             CodecMode::Lossless => 0,
             CodecMode::LossyVbr { target_ratio_x100 } => target_ratio_x100,
+            CodecMode::LossyQuality { quality_x1000 } => (quality_x1000 as u32).max(100),
         };
         st.last_f32 = dec.pcm_f32;
         if let Some(ints) = dec.pcm_i32 {
@@ -324,6 +326,45 @@ pub unsafe extern "C" fn qaa_encode_lossy_pcm_f32_with_level(
     }
 }
 
+/// Encode float32 PCM (`[-1.0, 1.0]`) into Constant-Perceptual-Quality VBR `.qaa` (`quality` in `0.0..=1.0`).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_encode_lossy_quality_pcm_f32_with_level(
+    pcm_ptr: *const f32,
+    sample_values_len: usize,
+    channels: u32,
+    sample_rate: u32,
+    precision_code: u32,
+    quality: f32,
+    solid_clusters: u32,
+    level: u32,
+) -> i32 {
+    let Some(level) = compression_level(level) else {
+        return set_err("invalid compression level");
+    };
+    let pcm = std::slice::from_raw_parts(pcm_ptr, sample_values_len);
+    let prec = SamplePrecision::from_u8(precision_code as u8).unwrap_or(SamplePrecision::Int16);
+    match encode_lossy_quality_qaa_with_level(
+        pcm,
+        channels as u8,
+        sample_rate,
+        prec,
+        quality,
+        solid_clusters != 0,
+        level,
+    ) {
+        Ok(bytes) => {
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.last_bytes = bytes;
+                st.last_error.clear();
+            });
+            0
+        }
+        Err(e) => set_err(e.to_string()),
+    }
+}
+
 /// Encode a WAV byte buffer directly into `.qaa` (`mode: 0 = lossless, 1 = lossy VBR`).
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
 #[no_mangle]
@@ -363,6 +404,16 @@ pub unsafe extern "C" fn qaa_encode_wav_bytes_with_level(
             wav.channels,
             wav.sample_rate,
             wav.precision,
+            solid_clusters != 0,
+            level,
+        )
+    } else if mode == 2 {
+        encode_lossy_quality_qaa_with_level(
+            &wav.pcm_f32,
+            wav.channels,
+            wav.sample_rate,
+            wav.precision,
+            target_ratio,
             solid_clusters != 0,
             level,
         )
@@ -410,6 +461,7 @@ pub unsafe extern "C" fn qaa_inspect_header(ptr: *const u8, len: usize) -> i32 {
                 st.mode = match h.mode {
                     CodecMode::Lossless => 0,
                     CodecMode::LossyVbr { target_ratio_x100 } => target_ratio_x100,
+                    CodecMode::LossyQuality { quality_x1000 } => (quality_x1000 as u32).max(100),
                 };
                 st.last_error.clear();
             });
@@ -595,6 +647,7 @@ pub unsafe extern "C" fn qaa_stream_open(ptr: *const u8, len: usize) -> i32 {
         st.mode = match h.mode {
             CodecMode::Lossless => 0,
             CodecMode::LossyVbr { target_ratio_x100 } => target_ratio_x100,
+            CodecMode::LossyQuality { quality_x1000 } => (quality_x1000 as u32).max(100),
         };
         st.streams.push((id, decoder));
         st.last_error.clear();
@@ -727,6 +780,10 @@ pub unsafe extern "C" fn qaa_build_solid_bank_from_wavs_with_level(
         pos += wlen;
         let mode = if mode_code == 0 {
             CodecMode::Lossless
+        } else if (mode_code & 0x8000_0000) != 0 {
+            CodecMode::LossyQuality {
+                quality_x1000: ((mode_code & 0x7FFF_FFFF).min(1000)) as u16,
+            }
         } else {
             CodecMode::LossyVbr {
                 target_ratio_x100: mode_code,

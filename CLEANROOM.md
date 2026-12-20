@@ -28,12 +28,12 @@ Every component in QuaAudio is derived from first-principles mathematics, public
    - Per-cluster LSB wasted-bit shift detection and spectral 32-band activity bitmasks skipping empty frequency bands.
    - Reversible deterministic pure-integer backward-adaptive 2nd-order sinusoidal spectral prediction (`AR(2)`), forward band `AR(2)`, pitch-warped `Lag-2` frame tracking, and classical Levinson-Durbin (1947/1960) integer `LPC-8` competition.
 
-5. **Perceptual Psychoacoustic & Binaural Spatial VBR Model**
-   - Analytical critical-band (Bark) scale mapping (Zwicker, 1961; Traunmüller, 1990) spanning 0 Hz to Nyquist with no artificial 16 kHz brickwall cutoff.
-   - Analytical Absolute Threshold of Hearing (Terhardt, 1979) augmented with high-frequency air weighting (8–22 kHz), simultaneous basilar-membrane spreading functions, and temporal post-masking below 10 kHz (Zwicker, 1961/1967) with ultrasonic air bands unmasked.
-   - Two-pass Lagrangian rate-allocation bisection targeting user-specified compression ratios (`targetRatio`).
-   - Binaural spatial preservation combining phase-locked Mid/Side coding below 2.6 kHz (preserving Interaural Time Difference, Rayleigh 1907) with delta-coded Gram-Schmidt orthogonalized Mid-projection ($\alpha_b$) and orthogonal Side diffuse energy ($\|S_{\perp,b}\|$) above 2.6 kHz (preserving both Interaural Level Difference and Interaural Coherence).
-   - In-domain MDCT band RMS conservation via baseband-folded coherent fine-structure restoration (no QMF filterbank and no MPEG SBR constructs).
+5. **Perceptual Psychoacoustic & Binaural Spatial VBR Model (container version 2)**
+   - Analytical critical-band (Bark) scale mapping (Zwicker, 1961; Traunmüller, 1990) spanning 0 Hz to Nyquist with Parseval bandwidth normalization $10\log_{10}(W_b/N)$ and no artificial 16 kHz brickwall cutoff.
+   - Absolute-dBFS Threshold of Hearing (Terhardt, 1979) floor paired with critical-band simultaneous basilar-membrane spreading, temporal post-masking below 10 kHz (Zwicker, 1961/1967), joint Mid+Side noise-floor water-filling, and zero-bit spectral-curvature tonality protection.
+   - Unbiased Uniform-Threshold Dead-Zone Quantization (UTQ) with Laplacian centroid reconstruction, supporting both single-pass Constant-Perceptual-Quality VBR (`quality` $\in [0, 1]$) and two-pass Safeguarded Log-Secant ratio-targeted VBR (`targetRatio`).
+   - Binaural spatial preservation combining full-band real scalar Mid-projection ($\alpha_b$, preserving Interaural Level Difference from 0 Hz to Nyquist without phase shift) with phase-locked orthogonal residuals below 1.5 kHz (preserving Rayleigh 1907 Interaural Time Difference) and Gram-Schmidt quadrature diffuse energy ($\|S_{\perp,b}\|$) restoration above 1.5 kHz (preserving Interaural Coherence).
+   - Non-destructive in-domain MDCT high-frequency (`> 5.5 kHz`) coherent fine-structure restoration with zero rescaling of surviving low/mid quantized bins (no QMF filterbank and no MPEG SBR constructs).
 
 6. **Entropy Coding & Dual-Level Solid Compression (`.qaa` + `.qaab`)**
    - rANS (Range Asymmetric Numeral Systems): Invented and dedicated to the public domain by Jarek Duda (2009, 2013), extended with 4-bucket and 8-bucket logarithmic Order-1 contexts (`mag_ctx8`).

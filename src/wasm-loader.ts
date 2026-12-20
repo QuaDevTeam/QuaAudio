@@ -26,6 +26,16 @@ export interface QuaAudioWasmExports extends QuaAudioDecoderExports {
   qaa_encode_lossy_pcm_f32_with_level: (
     ...args: [...Parameters<QuaAudioWasmExports['qaa_encode_lossy_pcm_f32']>, level: number]
   ) => number
+  qaa_encode_lossy_quality_pcm_f32_with_level: (
+    pcmPtr: number,
+    sampleValuesLen: number,
+    channels: number,
+    sampleRate: number,
+    precisionCode: number,
+    quality: number,
+    solidClusters: number,
+    level: number,
+  ) => number
   qaa_encode_wav_bytes: (
     wavPtr: number,
     wavLen: number,

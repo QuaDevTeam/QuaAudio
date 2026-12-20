@@ -1700,6 +1700,37 @@ pub fn emit_residual_band_subhdr(
     }
 }
 
+/// Lossy V2 residual sub-header emitter with truncation-free fixed-point Rice `k` estimation.
+pub fn emit_lossy_band_subhdr(
+    values: &[u32],
+    ctrl: &mut Vec<u8>,
+    quot: &mut Vec<u8>,
+    micro: &mut Vec<u8>,
+    rem_writer: &mut BitWriter,
+) {
+    let max_zz = values.iter().copied().max().unwrap_or(0);
+    if max_zz == 0 {
+        ctrl.push(255);
+    } else if max_zz <= 2 {
+        ctrl.push(253);
+        pack_base3_quintets(values, micro);
+    } else if max_zz <= 4 {
+        ctrl.push(254);
+        pack_base5_triplets(values, micro);
+    } else {
+        let sum: u64 = values.iter().map(|&v| v as u64).sum();
+        let denom = (values.len() as u64).max(1) << 8;
+        let scaled = (sum * 181) / denom;
+        let k = if scaled == 0 {
+            0
+        } else {
+            (63 - scaled.leading_zeros()).min(20) as u8
+        };
+        ctrl.push(k);
+        split_rice_band(values, k, quot, rem_writer);
+    }
+}
+
 /// Inverse of `emit_residual_band_subhdr`.
 #[allow(clippy::too_many_arguments)]
 pub fn read_residual_band_subhdr(

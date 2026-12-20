@@ -1,8 +1,8 @@
 use quaaudio::{
     build_solid_bank, build_solid_bank_with_level, decode_qaa, encode_lossless_qaa,
-    encode_lossless_qaa_with_level, encode_lossy_vbr_qaa, encode_lossy_vbr_qaa_with_level,
-    BankTrackInput, CodecMode, CompressionLevel, QaaStreamDecoder, SamplePrecision,
-    SolidBankArchive,
+    encode_lossless_qaa_with_level, encode_lossy_quality_qaa, encode_lossy_vbr_qaa,
+    encode_lossy_vbr_qaa_with_level, BankTrackInput, CodecMode, CompressionLevel, QaaStreamDecoder,
+    SamplePrecision, SolidBankArchive,
 };
 
 #[test]
@@ -61,8 +61,7 @@ fn offline_vbr_keeps_the_standard_float_bits() {
         )
         .unwrap();
         assert!(high.len() <= standard.len());
-        // The lossy bitstream is unchanged, so lossy files stay readable by version-1 decoders.
-        assert_eq!((standard[4], high[4]), (1, 1));
+        assert_eq!((standard[4], high[4]), (2, 2));
         let a = decode_qaa(&standard).unwrap();
         let b = decode_qaa(&high).unwrap();
         assert_eq!(a.pcm_f32.len(), b.pcm_f32.len());
@@ -71,6 +70,69 @@ fn offline_vbr_keeps_the_standard_float_bits() {
             .iter()
             .zip(&b.pcm_f32)
             .all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+}
+
+#[test]
+fn perceptual_v2_preserves_low_frequencies_and_constant_quality_adapts_to_sparsity() {
+    let sr = 48_000usize;
+    let frames = sr * 3;
+    let mut dense = vec![0.0f32; frames * 2];
+    let mut sparse = vec![0.0f32; frames * 2];
+    for i in 0..frames {
+        let t = i as f32 / sr as f32;
+        let bass = 0.30 * (2.0 * std::f32::consts::PI * 82.41 * t).sin()
+            + 0.18 * (2.0 * std::f32::consts::PI * 164.81 * t).sin();
+        let chord = 0.22 * (2.0 * std::f32::consts::PI * 261.63 * t).sin()
+            + 0.16 * (2.0 * std::f32::consts::PI * 329.63 * t).sin()
+            + 0.12 * (2.0 * std::f32::consts::PI * 392.00 * t).sin();
+        let air = 0.06 * (2.0 * std::f32::consts::PI * 14_500.0 * t).sin();
+        let side = 0.10 * (2.0 * std::f32::consts::PI * 1950.0 * t + 0.8).sin();
+        dense[i * 2] = (bass + chord + air + side).clamp(-0.98, 0.98);
+        dense[i * 2 + 1] = (bass + 0.7 * (chord + air) - side).clamp(-0.98, 0.98);
+        if (i / 12_000) % 3 == 1 {
+            sparse[i * 2] = 0.25 * chord;
+            sparse[i * 2 + 1] = 0.25 * chord;
+        }
+    }
+
+    let vbr16 =
+        encode_lossy_vbr_qaa(&dense, 2, sr as u32, SamplePrecision::Int16, 16.0, true).unwrap();
+    let dec16 = decode_qaa(&vbr16).unwrap();
+    let mut sig_sq = 0.0f64;
+    let mut err_sq = 0.0f64;
+    for (&o, &d) in dense.iter().zip(&dec16.pcm_f32) {
+        sig_sq += (o as f64) * (o as f64);
+        let e = (o - d) as f64;
+        err_sq += e * e;
+    }
+    let snr16_db = 10.0 * (sig_sq / err_sq.max(1e-18)).log10();
+    assert!(
+        snr16_db > 15.0,
+        "expected >15 dB full-band SNR at 16:1 on rich bass+chord+air mix, got {snr16_db:.2} dB"
+    );
+
+    let cq_dense =
+        encode_lossy_quality_qaa(&dense, 2, sr as u32, SamplePrecision::Int16, 0.55, true).unwrap();
+    let cq_sparse =
+        encode_lossy_quality_qaa(&sparse, 2, sr as u32, SamplePrecision::Int16, 0.55, true)
+            .unwrap();
+    assert!(
+        cq_sparse.len() * 2 < cq_dense.len(),
+        "constant-quality VBR should naturally compress sparse stem ({} B) far below dense mix ({} B)",
+        cq_sparse.len(),
+        cq_dense.len()
+    );
+
+    let dec_cq = decode_qaa(&cq_dense).unwrap();
+    let mut stream = QaaStreamDecoder::new(cq_dense.into()).unwrap();
+    let mut streamed = vec![0.0f32; dense.len()];
+    assert_eq!(
+        stream.read_interleaved_f32(&mut streamed).unwrap(),
+        dense.len()
+    );
+    for (a, b) in streamed.iter().zip(&dec_cq.pcm_f32) {
+        assert!((a - b).abs() < 1e-6);
     }
 }
 

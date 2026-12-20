@@ -20,9 +20,16 @@ export interface QuaAudioEncodeOptions {
   compressionLevel?: QuaAudioCompressionLevel
   /**
    * Target compression ratio relative to uncompressed PCM for `'lossy'` VBR mode (e.g. `8` = 8:1, `12` = 12:1).
-   * Defaults to `8`.
+   * Ignored when `quality` is specified. Defaults to `8`.
    */
   targetRatio?: number
+  /**
+   * Constant-perceptual-quality setting (`0` to `1`) for `'lossy'` VBR mode (e.g. `0.55` ≈ reference
+   * perceptual masking threshold, `0.75` ≈ high fidelity, `0.9` ≈ transparent).
+   * When set, single-pass perceptual water-filling automatically compresses sparse stems/pauses
+   * at 20x–50x while allocating full bitrate to dense harmonic passages.
+   */
+  quality?: number
   /**
    * Enable solid cross-frame LZ77 + rANS compression inside seekable clusters. Defaults to `true`.
    */

@@ -61,6 +61,7 @@ export interface SolidBankTrackWavInput {
   wavBytes: Uint8Array
   mode?: QuaAudioMode
   targetRatio?: number
+  quality?: number
 }
 
 const utf8Encoder = new TextEncoder()
@@ -93,14 +94,18 @@ export async function encodeWavToQuaAudio(
   options: QuaAudioEncodeOptions = {},
 ): Promise<Uint8Array> {
   const wasm = await initQuaAudioWasm()
-  const mode = options.mode === 'lossy' ? 1 : 0
-  const ratio = options.targetRatio ?? 8.0
+  const hasQuality = options.mode === 'lossy' && options.quality !== undefined
+  if (hasQuality && (options.quality! < 0 || options.quality! > 1 || Number.isNaN(options.quality!))) {
+    throw new RangeError('QuaAudio lossy quality must be between 0 and 1')
+  }
+  const mode = options.mode === 'lossy' ? (hasQuality ? 2 : 1) : 0
+  const param = hasQuality ? options.quality! : (options.targetRatio ?? 8.0)
   const solid = options.solid === false ? 0 : 1
 
   const ptr = copyBytesToWasm(wasm, wavBytes)
   try {
     const rc = wasm.qaa_encode_wav_bytes_with_level(
-      ptr, wavBytes.byteLength, mode, ratio, solid, compressionCode(options.compressionLevel),
+      ptr, wavBytes.byteLength, mode, param, solid, compressionCode(options.compressionLevel),
     )
     if (rc !== 0) {
       throw new Error(readLastError(wasm))
@@ -200,20 +205,35 @@ export async function encodePcmToQuaAudio(
     }
   }
 
+  if (options.quality !== undefined && (options.quality < 0 || options.quality > 1 || Number.isNaN(options.quality))) {
+    throw new RangeError('QuaAudio lossy quality must be between 0 and 1')
+  }
+
   const byteLen = Math.max(4, floats.byteLength)
   const ptr = wasm.qaa_alloc(byteLen)
   try {
     new Float32Array(wasm.memory.buffer, ptr, floats.length).set(floats)
-    const rc = wasm.qaa_encode_lossy_pcm_f32_with_level(
-      ptr,
-      floats.length,
-      channels,
-      sampleRate,
-      precisionToCode(options.precision ?? 'int16'),
-      options.targetRatio ?? 8.0,
-      solid,
-      compressionCode(options.compressionLevel),
-    )
+    const rc = options.quality !== undefined
+      ? wasm.qaa_encode_lossy_quality_pcm_f32_with_level(
+          ptr,
+          floats.length,
+          channels,
+          sampleRate,
+          precisionToCode(options.precision ?? 'int16'),
+          options.quality,
+          solid,
+          compressionCode(options.compressionLevel),
+        )
+      : wasm.qaa_encode_lossy_pcm_f32_with_level(
+          ptr,
+          floats.length,
+          channels,
+          sampleRate,
+          precisionToCode(options.precision ?? 'int16'),
+          options.targetRatio ?? 8.0,
+          solid,
+          compressionCode(options.compressionLevel),
+        )
     if (rc !== 0) {
       throw new Error(readLastError(wasm))
     }
@@ -281,9 +301,18 @@ export async function buildSolidBankFromWavs(
   for (let i = 0; i < tracks.length; i++) {
     const t = tracks[i]!
     const kb = keyBuffers[i]!
-    const modeCode = t.mode === 'lossy'
-      ? Math.max(120, Math.round((t.targetRatio ?? 8.0) * 100))
-      : 0
+    let modeCode = 0
+    if (t.mode === 'lossy') {
+      if (t.quality !== undefined) {
+        if (t.quality < 0 || t.quality > 1 || Number.isNaN(t.quality)) {
+          throw new RangeError('QuaAudio lossy quality must be between 0 and 1')
+        }
+        modeCode = (0x80000000 | Math.round(t.quality * 1000)) >>> 0
+      }
+      else {
+        modeCode = Math.max(120, Math.round((t.targetRatio ?? 8.0) * 100))
+      }
+    }
     view.setUint32(offset, kb.byteLength, true)
     offset += 4
     packed.set(kb, offset)

@@ -162,6 +162,15 @@ describe('encoder compression levels and playback-only WASM', () => {
         sameBytes((await playback.decodeQuaAudio(high)).interleavedF32, ref.interleavedF32)
       }
     }
+
+    const qLow = await encodePcmToQuaAudio(samples, { ...format, channels: 2, mode: 'lossy', quality: 0.3 })
+    const qHigh = await encodePcmToQuaAudio(samples, { ...format, channels: 2, mode: 'lossy', quality: 0.85 })
+    expect(qLow.byteLength).toBeLessThan(qHigh.byteLength)
+    expect(inspectQuaAudio(qHigh).mode).toBe('lossy')
+    expect((await playback.decodeQuaAudio(qHigh)).totalSamples).toBe(samples.length / 2)
+    await expect(encodePcmToQuaAudio(samples, {
+      ...format, channels: 2, mode: 'lossy', quality: 1.5,
+    })).rejects.toThrow(/quality/)
   })
 
   it('keeps aliases addressable across mounts and forwards the level through Quack', async () => {

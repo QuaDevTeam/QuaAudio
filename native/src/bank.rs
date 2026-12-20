@@ -232,8 +232,8 @@ fn order_tracks_by_acoustic_tsp(
     base_order.sort_by(|&a, &b| {
         let ta = &tracks[a];
         let tb = &tracks[b];
-        let ma = matches!(ta.mode, CodecMode::LossyVbr { .. });
-        let mb = matches!(tb.mode, CodecMode::LossyVbr { .. });
+        let ma = ta.mode.is_lossy();
+        let mb = tb.mode.is_lossy();
         ma.cmp(&mb)
             .then_with(|| ta.channels.cmp(&tb.channels))
             .then_with(|| ta.sample_rate.cmp(&tb.sample_rate))
@@ -248,11 +248,11 @@ fn order_tracks_by_acoustic_tsp(
     let mut start = 0usize;
     while start < n {
         let t0 = &tracks[base_order[start]];
-        let m0 = matches!(t0.mode, CodecMode::LossyVbr { .. });
+        let m0 = t0.mode.is_lossy();
         let mut end = start + 1;
         while end < n {
             let te = &tracks[base_order[end]];
-            let me = matches!(te.mode, CodecMode::LossyVbr { .. });
+            let me = te.mode.is_lossy();
             if me != m0 || te.channels != t0.channels || te.sample_rate != t0.sample_rate {
                 break;
             }
@@ -367,7 +367,7 @@ pub fn build_solid_bank_with_level(
     let analyzed_res: Vec<Result<Option<AnalyzedLossyTrack>, QuaAudioError>> =
         par_collect(tracks.len(), |idx| {
             let t = &tracks[idx];
-            if matches!(t.mode, CodecMode::LossyVbr { .. }) {
+            if t.mode.is_lossy() {
                 Ok(Some(analyze_lossy_track(
                     &t.pcm_f32,
                     t.channels,
@@ -529,8 +529,7 @@ pub fn build_solid_bank_with_level(
                     clusters_rem: c_rem,
                 })
             }
-            CodecMode::LossyVbr { target_ratio_x100 } => {
-                let ratio = (target_ratio_x100.max(120) as f32) / 100.0;
+            CodecMode::LossyVbr { .. } | CodecMode::LossyQuality { .. } => {
                 let an = analyzed_lossy[idx].as_ref().unwrap();
                 let num_clusters = if an.num_frames == 0 {
                     0
@@ -544,7 +543,18 @@ pub fn build_solid_bank_with_level(
                         prepare_lossy_cluster(an, fs, fe, cb_slice)
                     })
                     .collect();
-                let q_db = solve_vbr_global_q_db_prepared(an, &preps, ratio, true);
+                let q_db = match t.mode {
+                    CodecMode::LossyVbr { target_ratio_x100 } => {
+                        let ratio = (target_ratio_x100.max(120) as f32) / 100.0;
+                        solve_vbr_global_q_db_prepared(an, &preps, ratio, true)
+                    }
+                    CodecMode::LossyQuality { quality_x1000 } => {
+                        crate::lossy::quality_to_global_q_db(
+                            (quality_x1000.min(1000) as f32) * 0.001,
+                        )
+                    }
+                    CodecMode::Lossless => unreachable!(),
+                };
 
                 let mut c_flags = Vec::with_capacity(num_clusters);
                 let mut c_counts = Vec::with_capacity(num_clusters);
@@ -837,6 +847,7 @@ fn pack_bank(
         let (mode_flag, ratio_param) = match tr.meta.mode {
             CodecMode::Lossless => (0u8, 0u32),
             CodecMode::LossyVbr { target_ratio_x100 } => (1u8, target_ratio_x100),
+            CodecMode::LossyQuality { quality_x1000 } => (1u8, (quality_x1000 as u32).max(100)),
         };
         dir.push(mode_flag | ((tr.meta.precision as u8 & 0x07) << 2));
         dir.push(tr.meta.channels);
@@ -1201,7 +1212,7 @@ fn decode_track_from_parts_with_layout<'a>(
                 pcm_f32,
             })
         }
-        CodecMode::LossyVbr { .. } => {
+        CodecMode::LossyVbr { .. } | CodecMode::LossyQuality { .. } => {
             let num_blocks = (active_samples + FRAME_SAMPLES - 1) / FRAME_SAMPLES;
             let total_frames = num_blocks + 1;
             let ola_len = (total_frames + 1) * FRAME_SAMPLES;
@@ -1234,6 +1245,7 @@ fn decode_track_from_parts_with_layout<'a>(
                     QuaAudioError::CorruptedStream("QAAB lossy rem span OOB".into())
                 })?;
                 decode_lossy_cluster_from_parts(
+                    fl,
                     s0_slice,
                     s1_slice,
                     s2_slice,

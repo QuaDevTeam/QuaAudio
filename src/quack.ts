@@ -272,6 +272,7 @@ export async function transcodeAudioBufferToQaa(
 ): Promise<{ buffer: Buffer, info: ReturnType<typeof inspectQuaAudio> }> {
   const mode: QuaAudioMode = options.mode ?? 'lossless'
   const targetRatio = options.targetRatio ?? 8.0
+  const quality = options.quality
   const solid = options.solid !== false
 
   if (isQuaAudio(input)) {
@@ -279,7 +280,7 @@ export async function transcodeAudioBufferToQaa(
     if (
       existing.mode === mode
       && existing.solidClusters === solid
-      && (mode === 'lossless' || Math.abs((existing.targetRatio ?? 8) - targetRatio) < 0.05)
+      && (mode === 'lossless' || (quality === undefined && Math.abs((existing.targetRatio ?? 8) - targetRatio) < 0.05))
     ) {
       const buf = Buffer.from(input.buffer, input.byteOffset, input.byteLength)
       return { buffer: buf, info: existing }
@@ -294,6 +295,7 @@ export async function transcodeAudioBufferToQaa(
   const qaaBytes = await encodeWavToQuaAudio(wavBytes, {
     mode,
     targetRatio,
+    quality,
     compressionLevel: options.compressionLevel,
     solid,
   })
@@ -321,6 +323,7 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
   }
   const mode: QuaAudioMode = options.mode ?? 'lossless'
   const targetRatio = options.targetRatio ?? 8.0
+  const quality = options.quality
   const filterPaths = options.paths
   const solid = options.solid !== false
   const chunkBudget = options.solidChunkBudgetBytes ?? 512 * 1024
@@ -426,6 +429,7 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
     const qaaBytes = await encodeWavToQuaAudio(item.wavBytes, {
       mode,
       targetRatio,
+      quality,
       compressionLevel: options.compressionLevel,
       solid,
     })
@@ -495,6 +499,7 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
         wavBytes: item.wavBytes,
         mode,
         targetRatio,
+        quality,
       })),
       chunkBudget,
       options.compressionLevel,

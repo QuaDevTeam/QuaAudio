@@ -4051,7 +4051,7 @@ unsafe fn dequantize_band_zigzag_avx2(zz: &[u32], step: f32, dead_zone: f32, out
         _mm256_storeu_ps(out_spec.as_mut_ptr().add(i), _mm256_andnot_ps(is_zero, signed));
         i += 8;
     }
-    while i < n {
+        while i < n {
         let u = zz[i];
         if u != 0 {
             let abs_qi = (u + 1) >> 1;
@@ -4062,6 +4062,203 @@ unsafe fn dequantize_band_zigzag_avx2(zz: &[u32], step: f32, dead_zone: f32, out
         }
         i += 1;
     }
+}
+
+/// Unbiased Uniform-Threshold Dead-Zone Quantizer (UTQ) + ZigZag encoder for V2 perceptual VBR:
+/// Maps `|v| * inv_step < threshold` to `0`, and `[k - 1 + threshold, k + threshold)` to `k >= 1`
+/// via `floor(mag + 1.0 - threshold).min(1_048_575)`.
+#[inline]
+pub fn quantize_band_utq_zigzag(
+    spec: &[f32],
+    inv_step: f32,
+    threshold: f32,
+    out_zz: &mut [u32],
+) -> bool {
+    let n = spec.len();
+    debug_assert_eq!(out_zz.len(), n);
+    let bias = 1.0 - threshold;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        unsafe {
+            let vinv = vdupq_n_f32(inv_step);
+            let vth = vdupq_n_f32(threshold);
+            let vbias = vdupq_n_f32(bias);
+            let vmax = vdupq_n_f32(1_048_575.0);
+            let vzero_f = vdupq_n_f32(0.0);
+            let vzero_i = vdupq_n_s32(0);
+            let mut or_acc = vdupq_n_u32(0);
+            let mut i = 0;
+            while i + 4 <= n {
+                let v = vld1q_f32(spec.as_ptr().add(i));
+                let mag = vmulq_f32(vabsq_f32(v), vinv);
+                let active = vcgeq_f32(mag, vth);
+                let qf = vminq_f32(vrndmq_f32(vaddq_f32(mag, vbias)), vmax);
+                let q_pos = vcvtq_s32_f32(qf);
+                let is_neg = vcltq_f32(v, vzero_f);
+                let qi_signed = vbslq_s32(is_neg, vnegq_s32(q_pos), q_pos);
+                let qi = vbslq_s32(active, qi_signed, vzero_i);
+                let zz =
+                    vreinterpretq_u32_s32(veorq_s32(vshlq_n_s32::<1>(qi), vshrq_n_s32::<31>(qi)));
+                vst1q_u32(out_zz.as_mut_ptr().add(i), zz);
+                or_acc = vorrq_u32(or_acc, zz);
+                i += 4;
+            }
+            let mut any_nz = vmaxvq_u32(or_acc) != 0;
+            while i < n {
+                let v = spec[i];
+                let mag = v.abs() * inv_step;
+                let qi = if mag < threshold {
+                    0i32
+                } else {
+                    let mq = (mag + bias).floor().min(1_048_575.0) as i32;
+                    if v < 0.0 { -mq } else { mq }
+                };
+                let zz = ((qi << 1) ^ (qi >> 31)) as u32;
+                out_zz[i] = zz;
+                if zz != 0 {
+                    any_nz = true;
+                }
+                i += 1;
+            }
+            return any_nz;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 8 && std::is_x86_feature_detected!("avx2") {
+            return unsafe { quantize_band_utq_zigzag_avx2(spec, inv_step, threshold, out_zz) };
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        unsafe {
+            let vinv = f32x4_splat(inv_step);
+            let vth = f32x4_splat(threshold);
+            let vbias = f32x4_splat(bias);
+            let vmax = f32x4_splat(1_048_575.0);
+            let vzero = f32x4_splat(0.0);
+            let mut or_acc = i32x4_splat(0);
+            let mut i = 0;
+            while i + 4 <= n {
+                let v = v128_load(spec.as_ptr().add(i) as *const v128);
+                let mag = f32x4_mul(f32x4_abs(v), vinv);
+                let active = f32x4_ge(mag, vth);
+                let qf = f32x4_pmin(f32x4_floor(f32x4_add(mag, vbias)), vmax);
+                let q_pos = i32x4_trunc_sat_f32x4(qf);
+                let is_neg = f32x4_lt(v, vzero);
+                let qi_signed = v128_bitselect(i32x4_neg(q_pos), q_pos, is_neg);
+                let qi = v128_and(qi_signed, active);
+                let zz = v128_xor(i32x4_shl(qi, 1), i32x4_shr(qi, 31));
+                v128_store(out_zz.as_mut_ptr().add(i) as *mut v128, zz);
+                or_acc = v128_or(or_acc, zz);
+                i += 4;
+            }
+            let mut any_nz = v128_any_true(or_acc);
+            while i < n {
+                let v = spec[i];
+                let mag = v.abs() * inv_step;
+                let qi = if mag < threshold {
+                    0i32
+                } else {
+                    let mq = (mag + bias).floor().min(1_048_575.0) as i32;
+                    if v < 0.0 { -mq } else { mq }
+                };
+                let zz = ((qi << 1) ^ (qi >> 31)) as u32;
+                out_zz[i] = zz;
+                if zz != 0 {
+                    any_nz = true;
+                }
+                i += 1;
+            }
+            return any_nz;
+        }
+    }
+
+    #[allow(unreachable_code)]
+    {
+        let mut any_nz = false;
+        for i in 0..n {
+            let v = spec[i];
+            let mag = v.abs() * inv_step;
+            let qi = if mag < threshold {
+                0i32
+            } else {
+                let mq = (mag + bias).floor().min(1_048_575.0) as i32;
+                if v < 0.0 { -mq } else { mq }
+            };
+            if qi != 0 {
+                any_nz = true;
+            }
+            out_zz[i] = ((qi << 1) ^ (qi >> 31)) as u32;
+        }
+        any_nz
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_band_utq_zigzag_avx2(
+    spec: &[f32],
+    inv_step: f32,
+    threshold: f32,
+    out_zz: &mut [u32],
+) -> bool {
+    use std::arch::x86_64::*;
+    let n = spec.len();
+    let bias = 1.0 - threshold;
+    let abs_mask = _mm256_set1_ps(f32::from_bits(0x7FFF_FFFF));
+    let vinv = _mm256_set1_ps(inv_step);
+    let vth = _mm256_set1_ps(threshold);
+    let vbias = _mm256_set1_ps(bias);
+    let vmax = _mm256_set1_ps(1_048_575.0);
+    let vzero = _mm256_setzero_ps();
+    let vzero_i = _mm256_setzero_si256();
+    let mut or_acc = _mm256_setzero_si256();
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(spec.as_ptr().add(i));
+        let mag = _mm256_mul_ps(_mm256_and_ps(v, abs_mask), vinv);
+        let active = _mm256_cmp_ps(mag, vth, _CMP_GE_OQ);
+        let qf = _mm256_min_ps(_mm256_floor_ps(_mm256_add_ps(mag, vbias)), vmax);
+        let q_pos = _mm256_cvttps_epi32(qf);
+        let is_neg = _mm256_castps_si256(_mm256_cmp_ps(v, vzero, _CMP_LT_OQ));
+        let q_neg = _mm256_sub_epi32(vzero_i, q_pos);
+        let qi_signed = _mm256_blendv_epi8(q_pos, q_neg, is_neg);
+        let qi = _mm256_and_si256(qi_signed, _mm256_castps_si256(active));
+        let zz = _mm256_xor_si256(_mm256_slli_epi32(qi, 1), _mm256_srai_epi32(qi, 31));
+        _mm256_storeu_si256(out_zz.as_mut_ptr().add(i) as *mut __m256i, zz);
+        or_acc = _mm256_or_si256(or_acc, zz);
+        i += 8;
+    }
+    let mut any_nz = _mm256_testz_si256(or_acc, or_acc) == 0;
+    while i < n {
+        let v = spec[i];
+        let mag = v.abs() * inv_step;
+        let qi = if mag < threshold {
+            0i32
+        } else {
+            let mq = (mag + bias).floor().min(1_048_575.0) as i32;
+            if v < 0.0 { -mq } else { mq }
+        };
+        let zz = ((qi << 1) ^ (qi >> 31)) as u32;
+        out_zz[i] = zz;
+        if zz != 0 {
+            any_nz = true;
+        }
+        i += 1;
+    }
+    any_nz
+}
+
+/// Unbiased Laplacian-centroid UTQ dequantizer for V2 perceptual VBR (`(|qi| + threshold - 0.56) * step`).
+#[inline]
+pub fn dequantize_band_utq_zigzag(zz: &[u32], step: f32, threshold: f32, out_spec: &mut [f32]) {
+    dequantize_band_zigzag(zz, step, threshold - 0.06, out_spec);
 }
 
 // ============================================================================
@@ -5903,6 +6100,41 @@ mod tests {
                 deq_simd[i]
             );
         }
+
+        let utq_spec = [
+            -1.6f32,
+            -0.57,
+            -0.59,
+            0.0,
+            0.57,
+            0.59,
+            1.0,
+            1.59,
+            -2.59,
+            25.3,
+            -99999.0,
+            -2_000_000.0,
+            3.7,
+            0.0,
+        ];
+        let mut zz_utq = vec![0u32; utq_spec.len()];
+        assert!(quantize_band_utq_zigzag(&utq_spec, 1.0, 0.58, &mut zz_utq));
+        for (i, &v) in utq_spec.iter().enumerate() {
+            let mag = v.abs();
+            let qi = if mag < 0.58 {
+                0i32
+            } else {
+                let mq = (mag + 0.42).floor().min(1_048_575.0) as i32;
+                if v < 0.0 { -mq } else { mq }
+            };
+            let zz_ref = ((qi << 1) ^ (qi >> 31)) as u32;
+            assert_eq!(zz_utq[i], zz_ref, "UTQ quantize mismatch at {i}");
+        }
+        let mut deq_utq = vec![0.0f32; utq_spec.len()];
+        dequantize_band_utq_zigzag(&zz_utq, 0.5, 0.58, &mut deq_utq);
+        assert_eq!(deq_utq[1], 0.0);
+        assert!((deq_utq[2] - (-1.02 * 0.5)).abs() < 1e-6);
+        assert!((deq_utq[5] - (1.02 * 0.5)).abs() < 1e-6);
     }
 
     #[test]

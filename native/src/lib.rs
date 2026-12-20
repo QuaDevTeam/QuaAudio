@@ -30,7 +30,10 @@ pub use format::{
     QAAB_MAGIC, QAAR_MAGIC, QAA_MAGIC,
 };
 pub use lossless::{decode_lossless_qaa, encode_lossless_qaa, encode_lossless_qaa_with_level};
-pub use lossy::{decode_lossy_vbr_qaa, encode_lossy_vbr_qaa, encode_lossy_vbr_qaa_with_level};
+pub use lossy::{
+    decode_lossy_vbr_qaa, encode_lossy_quality_qaa, encode_lossy_quality_qaa_with_level,
+    encode_lossy_vbr_qaa, encode_lossy_vbr_qaa_with_level, quality_to_global_q_db,
+};
 pub use stream::QaaStreamDecoder;
 pub use wav::{parse_wav, write_wav_exact, write_wav_pcm16, WavData};
 
@@ -177,7 +180,7 @@ pub fn decode_qaa(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError> {
                 pcm_f32: floats,
             })
         }
-        CodecMode::LossyVbr { .. } => {
+        CodecMode::LossyVbr { .. } | CodecMode::LossyQuality { .. } => {
             let floats = decode_lossy_vbr_qaa(bytes, &header)?;
             Ok(DecodedAudio {
                 sample_rate: header.sample_rate,
@@ -201,7 +204,9 @@ pub fn decode_qaa_f32_only(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError> 
             let ints = decode_lossless_qaa(bytes, &header)?;
             pcm_i32_to_f32(&ints, header.precision)
         }
-        CodecMode::LossyVbr { .. } => decode_lossy_vbr_qaa(bytes, &header)?,
+        CodecMode::LossyVbr { .. } | CodecMode::LossyQuality { .. } => {
+            decode_lossy_vbr_qaa(bytes, &header)?
+        }
     };
     Ok(DecodedAudio {
         sample_rate: header.sample_rate,
@@ -224,7 +229,7 @@ pub fn decode_qaa_planar_f32(bytes: &[u8]) -> Result<DecodedAudio, QuaAudioError
             let ints = decode_lossless_qaa(bytes, &header)?;
             pcm_i32_to_planar_f32(&ints, ch, header.precision)
         }
-        CodecMode::LossyVbr { .. } => {
+        CodecMode::LossyVbr { .. } | CodecMode::LossyQuality { .. } => {
             let interleaved = decode_lossy_vbr_qaa(bytes, &header)?;
             if ch <= 1 {
                 interleaved

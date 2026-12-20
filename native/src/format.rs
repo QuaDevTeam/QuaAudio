@@ -5,11 +5,9 @@ use std::fmt;
 pub const QAA_MAGIC: [u8; 4] = *b"QAA1";
 pub const QAAB_MAGIC: [u8; 4] = *b"QAAB";
 pub const QAAR_MAGIC: [u8; 4] = *b"QAAR";
-/// Container version written for lossless files and banks (time-domain lossless clusters,
-/// `Int32` precision and bit-exact `Float32`).
+/// Container version written for v2 time-domain lossless and v2 perceptual water-filling lossy files/banks.
 pub const FORMAT_VERSION: u8 = 2;
-/// Version written when nothing in the file needs version 2 (lossy-only files and banks),
-/// so older decoders keep reading them.
+/// Legacy v1 container version still decoded bit-identically by all readers.
 pub const LEGACY_FORMAT_VERSION: u8 = 1;
 
 /// Whether a decoder of this crate understands the given container version.
@@ -17,13 +15,9 @@ pub fn is_supported_version(version: u8) -> bool {
     (LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&version)
 }
 
-/// Oldest container version able to describe audio of this mode and precision.
-pub fn required_version(lossless: bool, precision: SamplePrecision) -> u8 {
-    if lossless || precision == SamplePrecision::Int32 {
-        FORMAT_VERSION
-    } else {
-        LEGACY_FORMAT_VERSION
-    }
+/// Container version written by current encoders (`FORMAT_VERSION` = 2).
+pub fn required_version(_lossless: bool, _precision: SamplePrecision) -> u8 {
+    FORMAT_VERSION
 }
 
 /// Default MDCT hop length (1024 samples per frame; 2048-sample lapped window).
@@ -36,13 +30,25 @@ pub const DEFAULT_CLUSTER_FRAMES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodecMode {
-    /// Default mode: bit-exact reversible integer spectral compression (`IntMDCT`) + blank elision.
+    /// Default mode: bit-exact reversible lossless compression + blank elision.
     Lossless,
     /// Perceptual & binaural spatial VBR targeting a user-specified compression ratio.
     LossyVbr {
-        /// Target compression ratio * 100 (e.g., 800 = 8.0x smaller than 16-bit PCM).
+        /// Target (or achieved) compression ratio * 100 (e.g., 800 = 8.0x smaller than PCM).
         target_ratio_x100: u32,
     },
+    /// Constant-perceptual-quality spatial VBR (`quality_x1000` in `0..=1000` for `0.0..=1.0`).
+    /// Naturally compresses sparse stems/silence at 20x–50x while giving dense mixes full fidelity.
+    LossyQuality {
+        quality_x1000: u16,
+    },
+}
+
+impl CodecMode {
+    #[inline]
+    pub fn is_lossy(self) -> bool {
+        !matches!(self, Self::Lossless)
+    }
 }
 
 impl Default for CodecMode {
@@ -173,6 +179,10 @@ impl QaaHeader {
                 flags |= 0x01;
                 target_ratio_x100
             }
+            CodecMode::LossyQuality { quality_x1000 } => {
+                flags |= 0x01;
+                (quality_x1000 as u32).max(100)
+            }
         };
         if self.solid_clusters {
             flags |= 0x02;
@@ -273,7 +283,11 @@ impl QaarPointer {
         let key_bytes = self.track_key.as_bytes();
         let mut out = Vec::with_capacity(24 + bank_bytes.len() + key_bytes.len());
         out.extend_from_slice(&QAAR_MAGIC);
-        out.push(required_version(false, self.precision));
+        out.push(if self.precision == SamplePrecision::Int32 {
+            FORMAT_VERSION
+        } else {
+            LEGACY_FORMAT_VERSION
+        });
         out.push(self.channels);
         out.push(self.precision as u8);
         out.push(0);
