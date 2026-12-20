@@ -1707,7 +1707,10 @@ fn synth_tail(out: &mut [i32], mut t: usize, s: usize, e: usize, res: &[i32], bl
 /// dot product, and only the small triangular in-block part stays serial. `narrow` blocks
 /// guarantee that every prediction sum fits in `i32`, so wrapping 32-bit arithmetic is exact
 /// there and vectorises twice as wide.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 #[inline(always)]
 fn synth_kernel<const P: usize, const NARROW: bool>(
     out: &mut [i32],
@@ -1744,6 +1747,275 @@ fn synth_kernel<const P: usize, const NARROW: bool>(
         };
         out[t..t + 4].copy_from_slice(&v);
         t += 4;
+    }
+    synth_tail(out, t, s, e, res, blk);
+}
+
+/// ARM64 NEON (`aarch64` — Qualcomm Snapdragon Oryon/Kryo & Apple Silicon) LPC synthesis kernel:
+/// Uses pairwise `vpaddq_s32` / `vpaddq_s64` 4-row transpose-reduction instead of four cross-lane
+/// `addv` horizontal reductions, avoiding 4–6 cycle SIMD->GPR stalls on Qualcomm Kryo/Oryon cores.
+#[cfg(target_arch = "aarch64")]
+fn synth_kernel_neon(out: &mut [i32], s: usize, e: usize, res: &[i32], blk: &DBlk, pad: usize) {
+    use std::arch::aarch64::*;
+    let (cm, c) = kernel_rows::<MAX_ORDER>(blk, pad);
+    let nv = pad / 4;
+    let mut t = s;
+    if blk.narrow {
+        while t + 4 <= e {
+            let r = &res[t - s..t - s + 4];
+            let mut o = [0i32; 4];
+            unsafe {
+                let hp = out.as_ptr().add(t - pad);
+                let mut a0 = vdupq_n_s32(0);
+                let mut a1 = vdupq_n_s32(0);
+                let mut a2 = vdupq_n_s32(0);
+                let mut a3 = vdupq_n_s32(0);
+                for k in 0..nv {
+                    let off = 4 * k;
+                    let hv = vld1q_s32(hp.add(off));
+                    a0 = vmlaq_s32(a0, hv, vld1q_s32(cm[0].as_ptr().add(off)));
+                    a1 = vmlaq_s32(a1, hv, vld1q_s32(cm[1].as_ptr().add(off)));
+                    a2 = vmlaq_s32(a2, hv, vld1q_s32(cm[2].as_ptr().add(off)));
+                    a3 = vmlaq_s32(a3, hv, vld1q_s32(cm[3].as_ptr().add(off)));
+                }
+                let sum = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+                vst1q_s32(o.as_mut_ptr(), sum);
+            }
+            let v = solve4_narrow(o, r, c, blk.qshift);
+            out[t..t + 4].copy_from_slice(&v);
+            t += 4;
+        }
+    } else {
+        while t + 4 <= e {
+            let r = &res[t - s..t - s + 4];
+            let mut o = [0i64; 4];
+            unsafe {
+                let hp = out.as_ptr().add(t - pad);
+                let mut a0 = vdupq_n_s64(0);
+                let mut a1 = vdupq_n_s64(0);
+                let mut a2 = vdupq_n_s64(0);
+                let mut a3 = vdupq_n_s64(0);
+                for k in 0..nv {
+                    let off = 4 * k;
+                    let hv = vld1q_s32(hp.add(off));
+                    let hv_lo = vget_low_s32(hv);
+                    let c0 = vld1q_s32(cm[0].as_ptr().add(off));
+                    let c1 = vld1q_s32(cm[1].as_ptr().add(off));
+                    let c2 = vld1q_s32(cm[2].as_ptr().add(off));
+                    let c3 = vld1q_s32(cm[3].as_ptr().add(off));
+                    a0 = vmlal_high_s32(vmlal_s32(a0, hv_lo, vget_low_s32(c0)), hv, c0);
+                    a1 = vmlal_high_s32(vmlal_s32(a1, hv_lo, vget_low_s32(c1)), hv, c1);
+                    a2 = vmlal_high_s32(vmlal_s32(a2, hv_lo, vget_low_s32(c2)), hv, c2);
+                    a3 = vmlal_high_s32(vmlal_s32(a3, hv_lo, vget_low_s32(c3)), hv, c3);
+                }
+                vst1q_s64(o.as_mut_ptr(), vpaddq_s64(a0, a1));
+                vst1q_s64(o.as_mut_ptr().add(2), vpaddq_s64(a2, a3));
+            }
+            let v = solve4_wide(o, r, c, blk.qshift);
+            out[t..t + 4].copy_from_slice(&v);
+            t += 4;
+        }
+    }
+    synth_tail(out, t, s, e, res, blk);
+}
+
+/// x86_64 AVX2 (`vpmulld` / `vpmuldq` + 1-cycle `vpunpck*` transpose-add) LPC synthesis kernel
+/// for Intel Core, AMD Ryzen, and Steam Deck Zen 2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn synth_kernel_avx2(
+    out: &mut [i32],
+    s: usize,
+    e: usize,
+    res: &[i32],
+    blk: &DBlk,
+    pad: usize,
+) {
+    use std::arch::x86_64::*;
+    let (cm, c) = kernel_rows::<MAX_ORDER>(blk, pad);
+    let mut t = s;
+    if blk.narrow {
+        while t + 4 <= e {
+            let hp = out.as_ptr().add(t - pad);
+            let r = &res[t - s..t - s + 4];
+            let mut a0 = _mm256_setzero_si256();
+            let mut a1 = _mm256_setzero_si256();
+            let mut a2 = _mm256_setzero_si256();
+            let mut a3 = _mm256_setzero_si256();
+            let mut off = 0usize;
+            while off + 8 <= pad {
+                let hv = _mm256_loadu_si256(hp.add(off) as *const __m256i);
+                a0 = _mm256_add_epi32(
+                    a0,
+                    _mm256_mullo_epi32(hv, _mm256_loadu_si256(cm[0].as_ptr().add(off) as *const __m256i)),
+                );
+                a1 = _mm256_add_epi32(
+                    a1,
+                    _mm256_mullo_epi32(hv, _mm256_loadu_si256(cm[1].as_ptr().add(off) as *const __m256i)),
+                );
+                a2 = _mm256_add_epi32(
+                    a2,
+                    _mm256_mullo_epi32(hv, _mm256_loadu_si256(cm[2].as_ptr().add(off) as *const __m256i)),
+                );
+                a3 = _mm256_add_epi32(
+                    a3,
+                    _mm256_mullo_epi32(hv, _mm256_loadu_si256(cm[3].as_ptr().add(off) as *const __m256i)),
+                );
+                off += 8;
+            }
+            let mut s0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+            let mut s1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+            let mut s2 = _mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1));
+            let mut s3 = _mm_add_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1));
+            if off < pad {
+                let hv = _mm_loadu_si128(hp.add(off) as *const __m128i);
+                s0 = _mm_add_epi32(s0, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[0].as_ptr().add(off) as *const __m128i)));
+                s1 = _mm_add_epi32(s1, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[1].as_ptr().add(off) as *const __m128i)));
+                s2 = _mm_add_epi32(s2, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[2].as_ptr().add(off) as *const __m128i)));
+                s3 = _mm_add_epi32(s3, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[3].as_ptr().add(off) as *const __m128i)));
+            }
+            let t01 = _mm_add_epi32(_mm_unpacklo_epi32(s0, s1), _mm_unpackhi_epi32(s0, s1));
+            let t23 = _mm_add_epi32(_mm_unpacklo_epi32(s2, s3), _mm_unpackhi_epi32(s2, s3));
+            let sum = _mm_add_epi32(_mm_unpacklo_epi64(t01, t23), _mm_unpackhi_epi64(t01, t23));
+            let mut o = [0i32; 4];
+            _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, sum);
+            let v = solve4_narrow(o, r, c, blk.qshift);
+            out[t..t + 4].copy_from_slice(&v);
+            t += 4;
+        }
+    } else {
+        while t + 4 <= e {
+            let hp = out.as_ptr().add(t - pad);
+            let r = &res[t - s..t - s + 4];
+            let mut a0 = _mm256_setzero_si256();
+            let mut a1 = _mm256_setzero_si256();
+            let mut a2 = _mm256_setzero_si256();
+            let mut a3 = _mm256_setzero_si256();
+            let mut off = 0usize;
+            while off + 8 <= pad {
+                let hv = _mm256_loadu_si256(hp.add(off) as *const __m256i);
+                let hv_odd = _mm256_srli_epi64(hv, 32);
+                let c0 = _mm256_loadu_si256(cm[0].as_ptr().add(off) as *const __m256i);
+                let c1 = _mm256_loadu_si256(cm[1].as_ptr().add(off) as *const __m256i);
+                let c2 = _mm256_loadu_si256(cm[2].as_ptr().add(off) as *const __m256i);
+                let c3 = _mm256_loadu_si256(cm[3].as_ptr().add(off) as *const __m256i);
+                a0 = _mm256_add_epi64(
+                    a0,
+                    _mm256_add_epi64(_mm256_mul_epi32(hv, c0), _mm256_mul_epi32(hv_odd, _mm256_srli_epi64(c0, 32))),
+                );
+                a1 = _mm256_add_epi64(
+                    a1,
+                    _mm256_add_epi64(_mm256_mul_epi32(hv, c1), _mm256_mul_epi32(hv_odd, _mm256_srli_epi64(c1, 32))),
+                );
+                a2 = _mm256_add_epi64(
+                    a2,
+                    _mm256_add_epi64(_mm256_mul_epi32(hv, c2), _mm256_mul_epi32(hv_odd, _mm256_srli_epi64(c2, 32))),
+                );
+                a3 = _mm256_add_epi64(
+                    a3,
+                    _mm256_add_epi64(_mm256_mul_epi32(hv, c3), _mm256_mul_epi32(hv_odd, _mm256_srli_epi64(c3, 32))),
+                );
+                off += 8;
+            }
+            let mut s0 = _mm_add_epi64(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+            let mut s1 = _mm_add_epi64(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+            let mut s2 = _mm_add_epi64(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1));
+            let mut s3 = _mm_add_epi64(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1));
+            if off < pad {
+                let hv = _mm_loadu_si128(hp.add(off) as *const __m128i);
+                let hv_odd = _mm_srli_epi64(hv, 32);
+                let c0 = _mm_loadu_si128(cm[0].as_ptr().add(off) as *const __m128i);
+                let c1 = _mm_loadu_si128(cm[1].as_ptr().add(off) as *const __m128i);
+                let c2 = _mm_loadu_si128(cm[2].as_ptr().add(off) as *const __m128i);
+                let c3 = _mm_loadu_si128(cm[3].as_ptr().add(off) as *const __m128i);
+                s0 = _mm_add_epi64(s0, _mm_add_epi64(_mm_mul_epi32(hv, c0), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c0, 32))));
+                s1 = _mm_add_epi64(s1, _mm_add_epi64(_mm_mul_epi32(hv, c1), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c1, 32))));
+                s2 = _mm_add_epi64(s2, _mm_add_epi64(_mm_mul_epi32(hv, c2), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c2, 32))));
+                s3 = _mm_add_epi64(s3, _mm_add_epi64(_mm_mul_epi32(hv, c3), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c3, 32))));
+            }
+            let r01 = _mm_add_epi64(_mm_unpacklo_epi64(s0, s1), _mm_unpackhi_epi64(s0, s1));
+            let r23 = _mm_add_epi64(_mm_unpacklo_epi64(s2, s3), _mm_unpackhi_epi64(s2, s3));
+            let mut o = [0i64; 4];
+            _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, r01);
+            _mm_storeu_si128(o.as_mut_ptr().add(2) as *mut __m128i, r23);
+            let v = solve4_wide(o, r, c, blk.qshift);
+            out[t..t + 4].copy_from_slice(&v);
+            t += 4;
+        }
+    }
+    synth_tail(out, t, s, e, res, blk);
+}
+
+/// x86_64 SSE4.1 (`pmulld` / `pmuldq`) LPC synthesis fallback for older pre-AVX2 Intel/AMD CPUs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn synth_kernel_sse41(
+    out: &mut [i32],
+    s: usize,
+    e: usize,
+    res: &[i32],
+    blk: &DBlk,
+    pad: usize,
+) {
+    use std::arch::x86_64::*;
+    let (cm, c) = kernel_rows::<MAX_ORDER>(blk, pad);
+    let nv = pad / 4;
+    let mut t = s;
+    if blk.narrow {
+        while t + 4 <= e {
+            let hp = out.as_ptr().add(t - pad);
+            let r = &res[t - s..t - s + 4];
+            let mut s0 = _mm_setzero_si128();
+            let mut s1 = _mm_setzero_si128();
+            let mut s2 = _mm_setzero_si128();
+            let mut s3 = _mm_setzero_si128();
+            for k in 0..nv {
+                let off = 4 * k;
+                let hv = _mm_loadu_si128(hp.add(off) as *const __m128i);
+                s0 = _mm_add_epi32(s0, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[0].as_ptr().add(off) as *const __m128i)));
+                s1 = _mm_add_epi32(s1, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[1].as_ptr().add(off) as *const __m128i)));
+                s2 = _mm_add_epi32(s2, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[2].as_ptr().add(off) as *const __m128i)));
+                s3 = _mm_add_epi32(s3, _mm_mullo_epi32(hv, _mm_loadu_si128(cm[3].as_ptr().add(off) as *const __m128i)));
+            }
+            let t01 = _mm_add_epi32(_mm_unpacklo_epi32(s0, s1), _mm_unpackhi_epi32(s0, s1));
+            let t23 = _mm_add_epi32(_mm_unpacklo_epi32(s2, s3), _mm_unpackhi_epi32(s2, s3));
+            let sum = _mm_add_epi32(_mm_unpacklo_epi64(t01, t23), _mm_unpackhi_epi64(t01, t23));
+            let mut o = [0i32; 4];
+            _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, sum);
+            let v = solve4_narrow(o, r, c, blk.qshift);
+            out[t..t + 4].copy_from_slice(&v);
+            t += 4;
+        }
+    } else {
+        while t + 4 <= e {
+            let hp = out.as_ptr().add(t - pad);
+            let r = &res[t - s..t - s + 4];
+            let mut s0 = _mm_setzero_si128();
+            let mut s1 = _mm_setzero_si128();
+            let mut s2 = _mm_setzero_si128();
+            let mut s3 = _mm_setzero_si128();
+            for k in 0..nv {
+                let off = 4 * k;
+                let hv = _mm_loadu_si128(hp.add(off) as *const __m128i);
+                let hv_odd = _mm_srli_epi64(hv, 32);
+                let c0 = _mm_loadu_si128(cm[0].as_ptr().add(off) as *const __m128i);
+                let c1 = _mm_loadu_si128(cm[1].as_ptr().add(off) as *const __m128i);
+                let c2 = _mm_loadu_si128(cm[2].as_ptr().add(off) as *const __m128i);
+                let c3 = _mm_loadu_si128(cm[3].as_ptr().add(off) as *const __m128i);
+                s0 = _mm_add_epi64(s0, _mm_add_epi64(_mm_mul_epi32(hv, c0), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c0, 32))));
+                s1 = _mm_add_epi64(s1, _mm_add_epi64(_mm_mul_epi32(hv, c1), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c1, 32))));
+                s2 = _mm_add_epi64(s2, _mm_add_epi64(_mm_mul_epi32(hv, c2), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c2, 32))));
+                s3 = _mm_add_epi64(s3, _mm_add_epi64(_mm_mul_epi32(hv, c3), _mm_mul_epi32(hv_odd, _mm_srli_epi64(c3, 32))));
+            }
+            let r01 = _mm_add_epi64(_mm_unpacklo_epi64(s0, s1), _mm_unpackhi_epi64(s0, s1));
+            let r23 = _mm_add_epi64(_mm_unpacklo_epi64(s2, s3), _mm_unpackhi_epi64(s2, s3));
+            let mut o = [0i64; 4];
+            _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, r01);
+            _mm_storeu_si128(o.as_mut_ptr().add(2) as *mut __m128i, r23);
+            let v = solve4_wide(o, r, c, blk.qshift);
+            out[t..t + 4].copy_from_slice(&v);
+            t += 4;
+        }
     }
     synth_tail(out, t, s, e, res, blk);
 }
@@ -1853,9 +2125,32 @@ fn synth_segment(out: &mut [i32], blk: &DBlk, s: usize, e: usize, res: &[i32]) {
         return;
     }
     let r = &res[t - s..e - s];
+    #[cfg(target_arch = "aarch64")]
+    {
+        synth_kernel_neon(out, t, e, r, blk, pad);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                synth_kernel_avx2(out, t, e, r, blk, pad);
+            }
+            return;
+        }
+        if std::is_x86_feature_detected!("sse4.1") {
+            unsafe {
+                synth_kernel_sse41(out, t, e, r, blk, pad);
+            }
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     synth_kernel_simd128(out, t, e, r, blk, pad);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         macro_rules! by_order {
             ($narrow:literal) => {
@@ -2177,9 +2472,64 @@ fn decode_parsed(p: &Parsed, ch: usize, n: usize, dst: &mut [i32]) -> Result<(),
 
 #[inline(always)]
 fn post_stereo<const MODE: u8>(a: &[i32], b: &[i32], sa: u32, sb: u32, pre: u32, dst: &mut [i32]) {
-    for ((d, &x), &y) in dst.chunks_exact_mut(2).zip(a).zip(b) {
-        let x = x.wrapping_shl(sa);
-        let y = y.wrapping_shl(sb);
+    let n = a.len();
+    debug_assert_eq!(b.len(), n);
+    debug_assert_eq!(dst.len(), 2 * n);
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let vsa = vdupq_n_s32(sa as i32);
+        let vsb = vdupq_n_s32(sb as i32);
+        let vpre = vdupq_n_s32(pre as i32);
+        while i + 4 <= n {
+            let vx = vshlq_s32(vld1q_s32(a.as_ptr().add(i)), vsa);
+            let vy = vshlq_s32(vld1q_s32(b.as_ptr().add(i)), vsb);
+            let (vl, vr) = match MODE {
+                STEREO_MS => {
+                    let vr = vsubq_s32(vx, vshrq_n_s32::<1>(vy));
+                    (vaddq_s32(vr, vy), vr)
+                }
+                STEREO_LS => (vx, vsubq_s32(vx, vy)),
+                STEREO_RS => (vaddq_s32(vx, vy), vx),
+                _ => (vx, vy),
+            };
+            let pair = int32x4x2_t(vshlq_s32(vl, vpre), vshlq_s32(vr, vpre));
+            vst2q_s32(dst.as_mut_ptr().add(2 * i), pair);
+            i += 4;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let vsa = _mm_cvtsi32_si128(sa as i32);
+        let vsb = _mm_cvtsi32_si128(sb as i32);
+        let vpre = _mm_cvtsi32_si128(pre as i32);
+        while i + 4 <= n {
+            let vx = _mm_sll_epi32(_mm_loadu_si128(a.as_ptr().add(i) as *const __m128i), vsa);
+            let vy = _mm_sll_epi32(_mm_loadu_si128(b.as_ptr().add(i) as *const __m128i), vsb);
+            let (vl, vr) = match MODE {
+                STEREO_MS => {
+                    let vr = _mm_sub_epi32(vx, _mm_srai_epi32(vy, 1));
+                    (_mm_add_epi32(vr, vy), vr)
+                }
+                STEREO_LS => (vx, _mm_sub_epi32(vx, vy)),
+                STEREO_RS => (_mm_add_epi32(vx, vy), vx),
+                _ => (vx, vy),
+            };
+            let vl = _mm_sll_epi32(vl, vpre);
+            let vr = _mm_sll_epi32(vr, vpre);
+            _mm_storeu_si128(dst.as_mut_ptr().add(2 * i) as *mut __m128i, _mm_unpacklo_epi32(vl, vr));
+            _mm_storeu_si128(dst.as_mut_ptr().add(2 * i + 4) as *mut __m128i, _mm_unpackhi_epi32(vl, vr));
+            i += 4;
+        }
+    }
+
+    while i < n {
+        let x = a[i].wrapping_shl(sa);
+        let y = b[i].wrapping_shl(sb);
         let (l, r) = match MODE {
             STEREO_MS => {
                 let r = x.wrapping_sub(y >> 1);
@@ -2189,8 +2539,9 @@ fn post_stereo<const MODE: u8>(a: &[i32], b: &[i32], sa: u32, sb: u32, pre: u32,
             STEREO_RS => (x.wrapping_add(y), x),
             _ => (x, y),
         };
-        d[0] = l.wrapping_shl(pre);
-        d[1] = r.wrapping_shl(pre);
+        dst[2 * i] = l.wrapping_shl(pre);
+        dst[2 * i + 1] = r.wrapping_shl(pre);
+        i += 1;
     }
 }
 

@@ -37,7 +37,7 @@ use crate::format::{
 use crate::parallel::par_collect;
 use crate::simd::{
     dequantize_band_utq_zigzag, dequantize_band_zigzag, interleave_stereo_clamp_f32,
-    l1_dist_u8_32, quantize_band_utq_zigzag, scale_f32, sum_sq_f32,
+    l1_dist_u8_32, quantize_band_utq_zigzag, scale_f32, sum_sq_f32, ScopedFlushDenormals,
 };
 use crate::CompressionLevel;
 
@@ -208,6 +208,7 @@ pub(crate) fn analyze_lossy_track(
     }
 
     let analyzed_frames: Vec<AnalyzedFrame> = par_collect(num_frames, |f| {
+        let _ftz = ScopedFlushDenormals::enter();
         if frame_silent[f] {
             return AnalyzedFrame {
                 specs: vec![[0.0f32; FRAME_SAMPLES]; ch],
@@ -1483,6 +1484,7 @@ pub(crate) fn decode_lossy_cluster_with_offset(
     codebook: Option<&[[u8; NUM_BANDS]]>,
     ola: &mut [Vec<f32>],
 ) -> Result<usize, QuaAudioError> {
+    let _ftz = ScopedFlushDenormals::enter();
     if (flags & LOSSY_CLUSTER_V2) != 0 {
         decode_lossy_cluster_v2_with_offset(
             ctrl,

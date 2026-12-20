@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use crate::format::{FRAME_SAMPLES, SHORT_BLOCKS_PER_FRAME, SHORT_SAMPLES};
 use crate::simd::{
-    fft_radix2_butterfly_slice, imdct_overlap_add_win_simd, int_dct4_stages_12_fwd_fast,
+    float_dct4_core_simd, imdct_overlap_add_win_simd, int_dct4_stages_12_fwd_fast,
     int_dct4_stages_12_inv_fast, lift_butterfly_fwd_const, lift_butterfly_fwd_const_fast,
     lift_butterfly_inv_const, lift_butterfly_inv_const_fast, lift_fwd_scalar_noflip,
     lift_inv_scalar_noflip, lift_slice_fwd_flip, lift_slice_fwd_flip_fast, lift_slice_fwd_noflip,
@@ -729,75 +729,16 @@ impl FloatDct4Tables {
             im[dst] = a * s + b * c;
         }
 
-        // 2 + 3. Fused zero-multiply Radix-4 pass (combines half=1 & half=2 in a single memory pass!)
-        if m >= 4 {
-            for base in (0..m).step_by(4) {
-                let x0 = re[base];
-                let x1 = re[base + 1];
-                let x2 = re[base + 2];
-                let x3 = re[base + 3];
-                let y0 = im[base];
-                let y1 = im[base + 1];
-                let y2 = im[base + 2];
-                let y3 = im[base + 3];
-
-                let a0 = x0 + x1;
-                let a1 = x0 - x1;
-                let a2 = x2 + x3;
-                let a3 = x2 - x3;
-                let b0 = y0 + y1;
-                let b1 = y0 - y1;
-                let b2 = y2 + y3;
-                let b3 = y2 - y3;
-
-                re[base] = a0 + a2;
-                re[base + 2] = a0 - a2;
-                im[base] = b0 + b2;
-                im[base + 2] = b0 - b2;
-
-                re[base + 1] = a1 - b3;
-                re[base + 3] = a1 + b3;
-                im[base + 1] = b1 + a3;
-                im[base + 3] = b1 - a3;
-            }
-        } else {
-            for base in (0..m).step_by(2) {
-                let r0 = re[base];
-                let r1 = re[base + 1];
-                let i0 = im[base];
-                let i1 = im[base + 1];
-                re[base] = r0 + r1;
-                re[base + 1] = r0 - r1;
-                im[base] = i0 + i1;
-                im[base + 1] = i0 - i1;
-            }
-        }
-
-        // 4. SIMD Radix-2 stages for half >= 4
-        let mut half = 4usize;
-        let mut tw = 3usize;
-        while half < m {
-            let step = half * 2;
-            let cos_slice = &self.fft_cos[tw..tw + half];
-            let sin_slice = &self.fft_sin[tw..tw + half];
-            for base in (0..m).step_by(step) {
-                let (r0, r1) = re[base..base + step].split_at_mut(half);
-                let (i0, i1) = im[base..base + step].split_at_mut(half);
-                fft_radix2_butterfly_slice(r0, i0, r1, i1, cos_slice, sin_slice);
-            }
-            tw += half;
-            half = step;
-        }
-
-        // 5. Post-rotation (norm already folded into post_cos/post_sin) and unpack
-        for r in 0..m {
-            let u = re[r];
-            let v = im[r];
-            let c = self.post_cos[r];
-            let s = self.post_sin[r];
-            buf[2 * r] = u * c - v * s;
-            buf[self.n - 1 - 2 * r] = u * s + v * c;
-        }
+        // 2..5. Single-dispatch SIMD Radix-4 + Radix-2 butterflies + contiguous Post-rotation unpack
+        float_dct4_core_simd(
+            re,
+            im,
+            &self.fft_cos,
+            &self.fft_sin,
+            &self.post_cos,
+            &self.post_sin,
+            buf,
+        );
     }
 }
 

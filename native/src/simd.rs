@@ -1414,6 +1414,7 @@ pub fn lift_slice_inv_flip(x: &mut [i32], y: &mut [i32], s1: &[i32], s2: &[i32])
 
 /// Vectorized complex Radix-2 FFT butterfly stage for `half >= 4`:
 /// `tr = r1*c - i1*s; ti = r1*s + i1*c; r0' = r0+tr; i0' = i0+ti; r1' = r0-tr; i1' = i0-ti`.
+#[allow(dead_code)]
 #[inline]
 pub fn fft_radix2_butterfly_slice(
     r0: &mut [f32],
@@ -1534,6 +1535,7 @@ pub fn fft_radix2_butterfly_slice(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fft_radix2_butterfly_avx2(
     r0: &mut [f32],
@@ -1567,6 +1569,7 @@ unsafe fn fft_radix2_butterfly_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[target_feature(enable = "sse2")]
 unsafe fn fft_radix2_butterfly_sse2(
     r0: &mut [f32],
@@ -2240,8 +2243,11 @@ pub fn dot_and_norm_f32(a: &[f32], b: &[f32]) -> (f32, f32) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if n >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        if n >= 4 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             return unsafe { dot_and_norm_f32_avx2(a, b) };
+        }
+        if n >= 4 {
+            return unsafe { dot_and_norm_f32_sse2(a, b) };
         }
     }
 
@@ -2314,6 +2320,44 @@ unsafe fn dot_and_norm_f32_avx2(a: &[f32], b: &[f32]) -> (f32, f32) {
     };
     let mut dot = hsum(vdot);
     let mut norm = hsum(vnorm);
+    if i + 4 <= n {
+        let va = _mm_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm_loadu_ps(b.as_ptr().add(i));
+        let pd = _mm_mul_ps(va, vb);
+        let pn = _mm_mul_ps(va, va);
+        let sd = _mm_add_ps(pd, _mm_movehl_ps(pd, pd));
+        let sn = _mm_add_ps(pn, _mm_movehl_ps(pn, pn));
+        dot += _mm_cvtss_f32(_mm_add_ss(sd, _mm_shuffle_ps(sd, sd, 1)));
+        norm += _mm_cvtss_f32(_mm_add_ss(sn, _mm_shuffle_ps(sn, sn, 1)));
+        i += 4;
+    }
+    while i < n {
+        dot += a[i] * b[i];
+        norm += a[i] * a[i];
+        i += 1;
+    }
+    (dot, norm)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dot_and_norm_f32_sse2(a: &[f32], b: &[f32]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let mut vdot = _mm_setzero_ps();
+    let mut vnorm = _mm_setzero_ps();
+    let mut i = 0;
+    while i + 4 <= n {
+        let va = _mm_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm_loadu_ps(b.as_ptr().add(i));
+        vdot = _mm_add_ps(vdot, _mm_mul_ps(va, vb));
+        vnorm = _mm_add_ps(vnorm, _mm_mul_ps(va, va));
+        i += 4;
+    }
+    let sd = _mm_add_ps(vdot, _mm_movehl_ps(vdot, vdot));
+    let sn = _mm_add_ps(vnorm, _mm_movehl_ps(vnorm, vnorm));
+    let mut dot = _mm_cvtss_f32(_mm_add_ss(sd, _mm_shuffle_ps(sd, sd, 1)));
+    let mut norm = _mm_cvtss_f32(_mm_add_ss(sn, _mm_shuffle_ps(sn, sn, 1)));
     while i < n {
         dot += a[i] * b[i];
         norm += a[i] * a[i];
@@ -2460,9 +2504,15 @@ pub fn axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if n >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        if n >= 4 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             unsafe {
                 axpy_f32_avx2(dst, src, alpha);
+            }
+            return;
+        }
+        if n >= 4 {
+            unsafe {
+                axpy_f32_sse2(dst, src, alpha);
             }
             return;
         }
@@ -2506,6 +2556,32 @@ unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], alpha: f32) {
         let vs = _mm256_loadu_ps(src.as_ptr().add(i));
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_fmadd_ps(vs, va, vd));
         i += 8;
+    }
+    if i + 4 <= n {
+        let va4 = _mm_set1_ps(alpha);
+        let vd = _mm_loadu_ps(dst.as_ptr().add(i));
+        let vs = _mm_loadu_ps(src.as_ptr().add(i));
+        _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_fmadd_ps(vs, va4, vd));
+        i += 4;
+    }
+    while i < n {
+        dst[i] += alpha * src[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn axpy_f32_sse2(dst: &mut [f32], src: &[f32], alpha: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let va = _mm_set1_ps(alpha);
+    let mut i = 0;
+    while i + 4 <= n {
+        let vd = _mm_loadu_ps(dst.as_ptr().add(i));
+        let vs = _mm_loadu_ps(src.as_ptr().add(i));
+        _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_add_ps(vd, _mm_mul_ps(vs, va)));
+        i += 4;
     }
     while i < n {
         dst[i] += alpha * src[i];
@@ -3975,9 +4051,15 @@ pub fn dequantize_band_zigzag(zz: &[u32], step: f32, dead_zone: f32, out_spec: &
 
     #[cfg(target_arch = "x86_64")]
     {
-        if n >= 8 && std::is_x86_feature_detected!("avx2") {
+        if n >= 4 && std::is_x86_feature_detected!("avx2") {
             unsafe {
                 dequantize_band_zigzag_avx2(zz, step, dead_zone, out_spec);
+            }
+            return;
+        }
+        if n >= 4 {
+            unsafe {
+                dequantize_band_zigzag_sse2(zz, step, dead_zone, out_spec);
             }
             return;
         }
@@ -4051,7 +4133,55 @@ unsafe fn dequantize_band_zigzag_avx2(zz: &[u32], step: f32, dead_zone: f32, out
         _mm256_storeu_ps(out_spec.as_mut_ptr().add(i), _mm256_andnot_ps(is_zero, signed));
         i += 8;
     }
-        while i < n {
+    if i + 4 <= n {
+        let vstep4 = _mm_set1_ps(step);
+        let vadj4 = _mm_set1_ps(adj);
+        let vone4 = _mm_set1_epi32(1);
+        let vzero4 = _mm_setzero_si128();
+        let vz = _mm_loadu_si128(zz.as_ptr().add(i) as *const __m128i);
+        let abs_qi = _mm_srli_epi32(_mm_add_epi32(vz, vone4), 1);
+        let mag = _mm_mul_ps(_mm_add_ps(_mm_cvtepi32_ps(abs_qi), vadj4), vstep4);
+        let sbit = _mm_slli_epi32(_mm_and_si128(vz, vone4), 31);
+        let signed = _mm_or_ps(mag, _mm_castsi128_ps(sbit));
+        let is_zero = _mm_castsi128_ps(_mm_cmpeq_epi32(vz, vzero4));
+        _mm_storeu_ps(out_spec.as_mut_ptr().add(i), _mm_andnot_ps(is_zero, signed));
+        i += 4;
+    }
+    while i < n {
+        let u = zz[i];
+        if u != 0 {
+            let abs_qi = (u + 1) >> 1;
+            let mag = (abs_qi as f32 + adj) * step;
+            out_spec[i] = if (u & 1) != 0 { -mag } else { mag };
+        } else {
+            out_spec[i] = 0.0;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dequantize_band_zigzag_sse2(zz: &[u32], step: f32, dead_zone: f32, out_spec: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = zz.len();
+    let adj = dead_zone - 0.5;
+    let vstep = _mm_set1_ps(step);
+    let vadj = _mm_set1_ps(adj);
+    let vone = _mm_set1_epi32(1);
+    let vzero = _mm_setzero_si128();
+    let mut i = 0;
+    while i + 4 <= n {
+        let vz = _mm_loadu_si128(zz.as_ptr().add(i) as *const __m128i);
+        let abs_qi = _mm_srli_epi32(_mm_add_epi32(vz, vone), 1);
+        let mag = _mm_mul_ps(_mm_add_ps(_mm_cvtepi32_ps(abs_qi), vadj), vstep);
+        let sbit = _mm_slli_epi32(_mm_and_si128(vz, vone), 31);
+        let signed = _mm_or_ps(mag, _mm_castsi128_ps(sbit));
+        let is_zero = _mm_castsi128_ps(_mm_cmpeq_epi32(vz, vzero));
+        _mm_storeu_ps(out_spec.as_mut_ptr().add(i), _mm_andnot_ps(is_zero, signed));
+        i += 4;
+    }
+    while i < n {
         let u = zz[i];
         if u != 0 {
             let abs_qi = (u + 1) >> 1;
@@ -5259,8 +5389,11 @@ pub fn sum_sq_and_zeros_f32(a: &[f32]) -> (f32, usize) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if n >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        if n >= 4 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             return unsafe { sum_sq_and_zeros_f32_avx2(a) };
+        }
+        if n >= 4 {
+            return unsafe { sum_sq_and_zeros_f32_sse2(a) };
         }
     }
 
@@ -5332,8 +5465,47 @@ unsafe fn sum_sq_and_zeros_f32_avx2(a: &[f32]) -> (f32, usize) {
     }
     let lo = _mm256_castps256_ps128(vsum);
     let hi = _mm256_extractf128_ps(vsum, 1);
-    let s4 = _mm_add_ps(lo, hi);
+    let mut s4 = _mm_add_ps(lo, hi);
+    if i + 4 <= n {
+        let v = _mm_loadu_ps(a.as_ptr().add(i));
+        s4 = _mm_fmadd_ps(v, v, s4);
+        let abs4 = _mm_set1_ps(f32::from_bits(0x7FFF_FFFF));
+        let eps4 = _mm_set1_ps(1e-12);
+        let mask = _mm_movemask_ps(_mm_cmplt_ps(_mm_and_ps(v, abs4), eps4));
+        zeros += (mask as u32).count_ones() as usize;
+        i += 4;
+    }
     let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let mut sq = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+    while i < n {
+        let v = a[i];
+        sq += v * v;
+        if v.abs() < 1e-12 {
+            zeros += 1;
+        }
+        i += 1;
+    }
+    (sq, zeros)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn sum_sq_and_zeros_f32_sse2(a: &[f32]) -> (f32, usize) {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let abs_mask = _mm_set1_ps(f32::from_bits(0x7FFF_FFFF));
+    let eps = _mm_set1_ps(1e-12);
+    let mut vsum = _mm_setzero_ps();
+    let mut zeros = 0usize;
+    let mut i = 0;
+    while i + 4 <= n {
+        let v = _mm_loadu_ps(a.as_ptr().add(i));
+        vsum = _mm_add_ps(vsum, _mm_mul_ps(v, v));
+        let mask = _mm_movemask_ps(_mm_cmplt_ps(_mm_and_ps(v, abs_mask), eps));
+        zeros += (mask as u32).count_ones() as usize;
+        i += 4;
+    }
+    let s2 = _mm_add_ps(vsum, _mm_movehl_ps(vsum, vsum));
     let mut sq = _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
     while i < n {
         let v = a[i];
@@ -5372,9 +5544,15 @@ pub fn scale_copy_f32(dst: &mut [f32], src: &[f32], gain: f32) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if n >= 8 && std::is_x86_feature_detected!("avx2") {
+        if n >= 4 && std::is_x86_feature_detected!("avx2") {
             unsafe {
                 scale_copy_f32_avx2(dst, src, gain);
+            }
+            return;
+        }
+        if n >= 4 {
+            unsafe {
+                scale_copy_f32_sse2(dst, src, gain);
             }
             return;
         }
@@ -5415,6 +5593,28 @@ unsafe fn scale_copy_f32_avx2(dst: &mut [f32], src: &[f32], gain: f32) {
     while i + 8 <= n {
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i)), vg));
         i += 8;
+    }
+    if i + 4 <= n {
+        let vg4 = _mm_set1_ps(gain);
+        _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_mul_ps(_mm_loadu_ps(src.as_ptr().add(i)), vg4));
+        i += 4;
+    }
+    while i < n {
+        dst[i] = src[i] * gain;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn scale_copy_f32_sse2(dst: &mut [f32], src: &[f32], gain: f32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let vg = _mm_set1_ps(gain);
+    let mut i = 0;
+    while i + 4 <= n {
+        _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_mul_ps(_mm_loadu_ps(src.as_ptr().add(i)), vg));
+        i += 4;
     }
     while i < n {
         dst[i] = src[i] * gain;
@@ -5924,6 +6124,525 @@ unsafe fn band_ar2_stats_f64_avx2(f: &[i32], p1: &[i32], p2: &[i32]) -> (f64, f6
     (suu, svv, suv, syu, syv)
 }
 
+// ============================================================================
+// 7. Scoped x86_64 FTZ/DAZ Denormal Guard & Fused Single-Dispatch Float DCT-IV
+// ============================================================================
+
+/// Scoped RAII guard enabling SSE/AVX Flush-To-Zero (`FTZ`, bit 15) and Denormals-Are-Zero
+/// (`DAZ`, bit 6) in `MXCSR` (`0x8040`) during floating-point lossy MDCT/IMDCT DSP on `x86_64`
+/// (Intel Core, AMD Ryzen, Steam Deck Zen 2), restoring the caller's exact `MXCSR` on drop.
+pub struct ScopedFlushDenormals {
+    #[cfg(target_arch = "x86_64")]
+    prev_mxcsr: u32,
+    #[cfg(target_arch = "x86_64")]
+    changed: bool,
+}
+
+impl ScopedFlushDenormals {
+    #[inline]
+    pub fn enter() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let mut prev = 0u32;
+            std::arch::asm!(
+                "stmxcsr [{}]",
+                in(reg) &mut prev,
+                options(nostack, preserves_flags),
+            );
+            let next = prev | 0x8040;
+            let changed = next != prev;
+            if changed {
+                std::arch::asm!(
+                    "ldmxcsr [{}]",
+                    in(reg) &next,
+                    options(readonly, nostack, preserves_flags),
+                );
+            }
+            Self {
+                prev_mxcsr: prev,
+                changed,
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {}
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for ScopedFlushDenormals {
+    #[inline]
+    fn drop(&mut self) {
+        if self.changed {
+            unsafe {
+                std::arch::asm!(
+                    "ldmxcsr [{}]",
+                    in(reg) &self.prev_mxcsr,
+                    options(readonly, nostack, preserves_flags),
+                );
+            }
+        }
+    }
+}
+
+/// Fused single-dispatch SIMD floating-point DCT-IV core (Steps 2..5: Radix-4 + all Radix-2
+/// butterfly stages + symmetric contiguous Post-rotation unpack).
+/// Eliminates 127 per-butterfly CPUID checks and AVX-SSE transitions per frame on x86_64.
+pub fn float_dct4_core_simd(
+    re: &mut [f32],
+    im: &mut [f32],
+    fft_cos: &[f32],
+    fft_sin: &[f32],
+    post_cos: &[f32],
+    post_sin: &[f32],
+    buf: &mut [f32],
+) {
+    let m = re.len();
+    debug_assert_eq!(im.len(), m);
+    debug_assert_eq!(post_cos.len(), m);
+    debug_assert_eq!(post_sin.len(), m);
+    debug_assert_eq!(buf.len(), 2 * m);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if m >= 8 && (m & 7) == 0 {
+            unsafe {
+                float_dct4_core_neon(re, im, fft_cos, fft_sin, post_cos, post_sin, buf);
+            }
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if m >= 8 && (m & 7) == 0 {
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                unsafe {
+                    float_dct4_core_avx2(re, im, fft_cos, fft_sin, post_cos, post_sin, buf);
+                }
+                return;
+            }
+            unsafe {
+                float_dct4_core_sse2(re, im, fft_cos, fft_sin, post_cos, post_sin, buf);
+            }
+            return;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if m >= 8 && (m & 7) == 0 {
+            unsafe {
+                float_dct4_core_wasm128(re, im, fft_cos, fft_sin, post_cos, post_sin, buf);
+            }
+            return;
+        }
+    }
+
+    float_dct4_core_scalar(re, im, fft_cos, fft_sin, post_cos, post_sin, buf);
+}
+
+#[inline]
+fn float_dct4_radix4_pass(re: &mut [f32], im: &mut [f32]) {
+    let m = re.len();
+    if m >= 4 {
+        for base in (0..m).step_by(4) {
+            let (x0, x1, x2, x3) = (re[base], re[base + 1], re[base + 2], re[base + 3]);
+            let (y0, y1, y2, y3) = (im[base], im[base + 1], im[base + 2], im[base + 3]);
+            let (a0, a1, a2, a3) = (x0 + x1, x0 - x1, x2 + x3, x2 - x3);
+            let (b0, b1, b2, b3) = (y0 + y1, y0 - y1, y2 + y3, y2 - y3);
+            re[base] = a0 + a2;
+            re[base + 2] = a0 - a2;
+            im[base] = b0 + b2;
+            im[base + 2] = b0 - b2;
+            re[base + 1] = a1 - b3;
+            re[base + 3] = a1 + b3;
+            im[base + 1] = b1 + a3;
+            im[base + 3] = b1 - a3;
+        }
+    } else {
+        for base in (0..m).step_by(2) {
+            let (r0, r1, i0, i1) = (re[base], re[base + 1], im[base], im[base + 1]);
+            re[base] = r0 + r1;
+            re[base + 1] = r0 - r1;
+            im[base] = i0 + i1;
+            im[base + 1] = i0 - i1;
+        }
+    }
+}
+
+fn float_dct4_core_scalar(
+    re: &mut [f32],
+    im: &mut [f32],
+    fft_cos: &[f32],
+    fft_sin: &[f32],
+    post_cos: &[f32],
+    post_sin: &[f32],
+    buf: &mut [f32],
+) {
+    let m = re.len();
+    let n = 2 * m;
+    float_dct4_radix4_pass(re, im);
+    let mut half = 4usize;
+    let mut tw = 3usize;
+    while half < m {
+        let step = half * 2;
+        let cs = &fft_cos[tw..tw + half];
+        let sn = &fft_sin[tw..tw + half];
+        for base in (0..m).step_by(step) {
+            for j in 0..half {
+                let c = cs[j];
+                let s = sn[j];
+                let r1 = re[base + half + j];
+                let i1 = im[base + half + j];
+                let tr = r1 * c - i1 * s;
+                let ti = r1 * s + i1 * c;
+                let r0 = re[base + j];
+                let i0 = im[base + j];
+                re[base + j] = r0 + tr;
+                im[base + j] = i0 + ti;
+                re[base + half + j] = r0 - tr;
+                im[base + half + j] = i0 - ti;
+            }
+        }
+        tw += half;
+        half = step;
+    }
+    for r in 0..m {
+        let (u, v, c, s) = (re[r], im[r], post_cos[r], post_sin[r]);
+        buf[2 * r] = u * c - v * s;
+        buf[n - 1 - 2 * r] = u * s + v * c;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn float_dct4_core_neon(
+    re: &mut [f32],
+    im: &mut [f32],
+    fft_cos: &[f32],
+    fft_sin: &[f32],
+    post_cos: &[f32],
+    post_sin: &[f32],
+    buf: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let m = re.len();
+    float_dct4_radix4_pass(re, im);
+
+    let mut half = 4usize;
+    let mut tw = 3usize;
+    while half < m {
+        let step = half * 2;
+        let cp = fft_cos.as_ptr().add(tw);
+        let sp = fft_sin.as_ptr().add(tw);
+        for base in (0..m).step_by(step) {
+            let r0p = re.as_mut_ptr().add(base);
+            let i0p = im.as_mut_ptr().add(base);
+            let r1p = r0p.add(half);
+            let i1p = i0p.add(half);
+            let mut j = 0;
+            while j + 4 <= half {
+                let vr0 = vld1q_f32(r0p.add(j));
+                let vi0 = vld1q_f32(i0p.add(j));
+                let vr1 = vld1q_f32(r1p.add(j));
+                let vi1 = vld1q_f32(i1p.add(j));
+                let vc = vld1q_f32(cp.add(j));
+                let vs = vld1q_f32(sp.add(j));
+                let tr = vfmsq_f32(vmulq_f32(vr1, vc), vi1, vs);
+                let ti = vfmaq_f32(vmulq_f32(vr1, vs), vi1, vc);
+                vst1q_f32(r0p.add(j), vaddq_f32(vr0, tr));
+                vst1q_f32(i0p.add(j), vaddq_f32(vi0, ti));
+                vst1q_f32(r1p.add(j), vsubq_f32(vr0, tr));
+                vst1q_f32(i1p.add(j), vsubq_f32(vi0, ti));
+                j += 4;
+            }
+        }
+        tw += half;
+        half = step;
+    }
+
+    // Symmetric contiguous 8-float vector post-rotation (zero scatter!)
+    let mut r = 0usize;
+    let half_m = m / 2;
+    let bp = buf.as_mut_ptr();
+    while r < half_m {
+        let rb = m - 4 - r;
+        let u_lo = vld1q_f32(re.as_ptr().add(r));
+        let v_lo = vld1q_f32(im.as_ptr().add(r));
+        let c_lo = vld1q_f32(post_cos.as_ptr().add(r));
+        let s_lo = vld1q_f32(post_sin.as_ptr().add(r));
+        let even_lo = vfmsq_f32(vmulq_f32(u_lo, c_lo), v_lo, s_lo);
+        let odd_lo = vfmaq_f32(vmulq_f32(u_lo, s_lo), v_lo, c_lo);
+
+        let u_hi = vld1q_f32(re.as_ptr().add(rb));
+        let v_hi = vld1q_f32(im.as_ptr().add(rb));
+        let c_hi = vld1q_f32(post_cos.as_ptr().add(rb));
+        let s_hi = vld1q_f32(post_sin.as_ptr().add(rb));
+        let even_hi = vfmsq_f32(vmulq_f32(u_hi, c_hi), v_hi, s_hi);
+        let odd_hi = vfmaq_f32(vmulq_f32(u_hi, s_hi), v_hi, c_hi);
+
+        let odd_hi_r64 = vrev64q_f32(odd_hi);
+        let odd_hi_rev = vextq_f32::<2>(odd_hi_r64, odd_hi_r64);
+        let odd_lo_r64 = vrev64q_f32(odd_lo);
+        let odd_lo_rev = vextq_f32::<2>(odd_lo_r64, odd_lo_r64);
+
+        vst2q_f32(bp.add(2 * r), float32x4x2_t(even_lo, odd_hi_rev));
+        vst2q_f32(bp.add(2 * rb), float32x4x2_t(even_hi, odd_lo_rev));
+        r += 4;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn float_dct4_core_avx2(
+    re: &mut [f32],
+    im: &mut [f32],
+    fft_cos: &[f32],
+    fft_sin: &[f32],
+    post_cos: &[f32],
+    post_sin: &[f32],
+    buf: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let m = re.len();
+    float_dct4_radix4_pass(re, im);
+
+    let mut half = 4usize;
+    let mut tw = 3usize;
+    while half < m {
+        let step = half * 2;
+        let cp = fft_cos.as_ptr().add(tw);
+        let sp = fft_sin.as_ptr().add(tw);
+        if half == 4 {
+            // Pure VEX 128-bit stage inside AVX2+FMA context: zero AVX-SSE transition!
+            let vc = _mm_loadu_ps(cp);
+            let vs = _mm_loadu_ps(sp);
+            for base in (0..m).step_by(8) {
+                let r0p = re.as_mut_ptr().add(base);
+                let i0p = im.as_mut_ptr().add(base);
+                let vr0 = _mm_loadu_ps(r0p);
+                let vi0 = _mm_loadu_ps(i0p);
+                let vr1 = _mm_loadu_ps(r0p.add(4));
+                let vi1 = _mm_loadu_ps(i0p.add(4));
+                let tr = _mm_fnmadd_ps(vi1, vs, _mm_mul_ps(vr1, vc));
+                let ti = _mm_fmadd_ps(vi1, vc, _mm_mul_ps(vr1, vs));
+                _mm_storeu_ps(r0p, _mm_add_ps(vr0, tr));
+                _mm_storeu_ps(i0p, _mm_add_ps(vi0, ti));
+                _mm_storeu_ps(r0p.add(4), _mm_sub_ps(vr0, tr));
+                _mm_storeu_ps(i0p.add(4), _mm_sub_ps(vi0, ti));
+            }
+        } else {
+            for base in (0..m).step_by(step) {
+                let r0p = re.as_mut_ptr().add(base);
+                let i0p = im.as_mut_ptr().add(base);
+                let r1p = r0p.add(half);
+                let i1p = i0p.add(half);
+                let mut j = 0;
+                while j + 8 <= half {
+                    let vr0 = _mm256_loadu_ps(r0p.add(j));
+                    let vi0 = _mm256_loadu_ps(i0p.add(j));
+                    let vr1 = _mm256_loadu_ps(r1p.add(j));
+                    let vi1 = _mm256_loadu_ps(i1p.add(j));
+                    let vc = _mm256_loadu_ps(cp.add(j));
+                    let vs = _mm256_loadu_ps(sp.add(j));
+                    let tr = _mm256_fnmadd_ps(vi1, vs, _mm256_mul_ps(vr1, vc));
+                    let ti = _mm256_fmadd_ps(vi1, vc, _mm256_mul_ps(vr1, vs));
+                    _mm256_storeu_ps(r0p.add(j), _mm256_add_ps(vr0, tr));
+                    _mm256_storeu_ps(i0p.add(j), _mm256_add_ps(vi0, ti));
+                    _mm256_storeu_ps(r1p.add(j), _mm256_sub_ps(vr0, tr));
+                    _mm256_storeu_ps(i1p.add(j), _mm256_sub_ps(vi0, ti));
+                    j += 8;
+                }
+            }
+        }
+        tw += half;
+        half = step;
+    }
+
+    let mut r = 0usize;
+    let half_m = m / 2;
+    let bp = buf.as_mut_ptr();
+    while r < half_m {
+        let rb = m - 4 - r;
+        let u_lo = _mm_loadu_ps(re.as_ptr().add(r));
+        let v_lo = _mm_loadu_ps(im.as_ptr().add(r));
+        let c_lo = _mm_loadu_ps(post_cos.as_ptr().add(r));
+        let s_lo = _mm_loadu_ps(post_sin.as_ptr().add(r));
+        let even_lo = _mm_fnmadd_ps(v_lo, s_lo, _mm_mul_ps(u_lo, c_lo));
+        let odd_lo = _mm_fmadd_ps(v_lo, c_lo, _mm_mul_ps(u_lo, s_lo));
+
+        let u_hi = _mm_loadu_ps(re.as_ptr().add(rb));
+        let v_hi = _mm_loadu_ps(im.as_ptr().add(rb));
+        let c_hi = _mm_loadu_ps(post_cos.as_ptr().add(rb));
+        let s_hi = _mm_loadu_ps(post_sin.as_ptr().add(rb));
+        let even_hi = _mm_fnmadd_ps(v_hi, s_hi, _mm_mul_ps(u_hi, c_hi));
+        let odd_hi = _mm_fmadd_ps(v_hi, c_hi, _mm_mul_ps(u_hi, s_hi));
+
+        let odd_hi_rev = _mm_shuffle_ps(odd_hi, odd_hi, 0x1B);
+        let odd_lo_rev = _mm_shuffle_ps(odd_lo, odd_lo, 0x1B);
+
+        _mm_storeu_ps(bp.add(2 * r), _mm_unpacklo_ps(even_lo, odd_hi_rev));
+        _mm_storeu_ps(bp.add(2 * r + 4), _mm_unpackhi_ps(even_lo, odd_hi_rev));
+        _mm_storeu_ps(bp.add(2 * rb), _mm_unpacklo_ps(even_hi, odd_lo_rev));
+        _mm_storeu_ps(bp.add(2 * rb + 4), _mm_unpackhi_ps(even_hi, odd_lo_rev));
+        r += 4;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn float_dct4_core_sse2(
+    re: &mut [f32],
+    im: &mut [f32],
+    fft_cos: &[f32],
+    fft_sin: &[f32],
+    post_cos: &[f32],
+    post_sin: &[f32],
+    buf: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let m = re.len();
+    float_dct4_radix4_pass(re, im);
+
+    let mut half = 4usize;
+    let mut tw = 3usize;
+    while half < m {
+        let step = half * 2;
+        let cp = fft_cos.as_ptr().add(tw);
+        let sp = fft_sin.as_ptr().add(tw);
+        for base in (0..m).step_by(step) {
+            let r0p = re.as_mut_ptr().add(base);
+            let i0p = im.as_mut_ptr().add(base);
+            let r1p = r0p.add(half);
+            let i1p = i0p.add(half);
+            let mut j = 0;
+            while j + 4 <= half {
+                let vr0 = _mm_loadu_ps(r0p.add(j));
+                let vi0 = _mm_loadu_ps(i0p.add(j));
+                let vr1 = _mm_loadu_ps(r1p.add(j));
+                let vi1 = _mm_loadu_ps(i1p.add(j));
+                let vc = _mm_loadu_ps(cp.add(j));
+                let vs = _mm_loadu_ps(sp.add(j));
+                let tr = _mm_sub_ps(_mm_mul_ps(vr1, vc), _mm_mul_ps(vi1, vs));
+                let ti = _mm_add_ps(_mm_mul_ps(vr1, vs), _mm_mul_ps(vi1, vc));
+                _mm_storeu_ps(r0p.add(j), _mm_add_ps(vr0, tr));
+                _mm_storeu_ps(i0p.add(j), _mm_add_ps(vi0, ti));
+                _mm_storeu_ps(r1p.add(j), _mm_sub_ps(vr0, tr));
+                _mm_storeu_ps(i1p.add(j), _mm_sub_ps(vi0, ti));
+                j += 4;
+            }
+        }
+        tw += half;
+        half = step;
+    }
+
+    let mut r = 0usize;
+    let half_m = m / 2;
+    let bp = buf.as_mut_ptr();
+    while r < half_m {
+        let rb = m - 4 - r;
+        let u_lo = _mm_loadu_ps(re.as_ptr().add(r));
+        let v_lo = _mm_loadu_ps(im.as_ptr().add(r));
+        let c_lo = _mm_loadu_ps(post_cos.as_ptr().add(r));
+        let s_lo = _mm_loadu_ps(post_sin.as_ptr().add(r));
+        let even_lo = _mm_sub_ps(_mm_mul_ps(u_lo, c_lo), _mm_mul_ps(v_lo, s_lo));
+        let odd_lo = _mm_add_ps(_mm_mul_ps(u_lo, s_lo), _mm_mul_ps(v_lo, c_lo));
+
+        let u_hi = _mm_loadu_ps(re.as_ptr().add(rb));
+        let v_hi = _mm_loadu_ps(im.as_ptr().add(rb));
+        let c_hi = _mm_loadu_ps(post_cos.as_ptr().add(rb));
+        let s_hi = _mm_loadu_ps(post_sin.as_ptr().add(rb));
+        let even_hi = _mm_sub_ps(_mm_mul_ps(u_hi, c_hi), _mm_mul_ps(v_hi, s_hi));
+        let odd_hi = _mm_add_ps(_mm_mul_ps(u_hi, s_hi), _mm_mul_ps(v_hi, c_hi));
+
+        let odd_hi_rev = _mm_shuffle_ps(odd_hi, odd_hi, 0x1B);
+        let odd_lo_rev = _mm_shuffle_ps(odd_lo, odd_lo, 0x1B);
+
+        _mm_storeu_ps(bp.add(2 * r), _mm_unpacklo_ps(even_lo, odd_hi_rev));
+        _mm_storeu_ps(bp.add(2 * r + 4), _mm_unpackhi_ps(even_lo, odd_hi_rev));
+        _mm_storeu_ps(bp.add(2 * rb), _mm_unpacklo_ps(even_hi, odd_lo_rev));
+        _mm_storeu_ps(bp.add(2 * rb + 4), _mm_unpackhi_ps(even_hi, odd_lo_rev));
+        r += 4;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn float_dct4_core_wasm128(
+    re: &mut [f32],
+    im: &mut [f32],
+    fft_cos: &[f32],
+    fft_sin: &[f32],
+    post_cos: &[f32],
+    post_sin: &[f32],
+    buf: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let m = re.len();
+    float_dct4_radix4_pass(re, im);
+
+    let mut half = 4usize;
+    let mut tw = 3usize;
+    while half < m {
+        let step = half * 2;
+        let cp = fft_cos.as_ptr().add(tw);
+        let sp = fft_sin.as_ptr().add(tw);
+        for base in (0..m).step_by(step) {
+            let r0p = re.as_mut_ptr().add(base);
+            let i0p = im.as_mut_ptr().add(base);
+            let r1p = r0p.add(half);
+            let i1p = i0p.add(half);
+            let mut j = 0;
+            while j + 4 <= half {
+                let vr0 = v128_load(r0p.add(j) as *const v128);
+                let vi0 = v128_load(i0p.add(j) as *const v128);
+                let vr1 = v128_load(r1p.add(j) as *const v128);
+                let vi1 = v128_load(i1p.add(j) as *const v128);
+                let vc = v128_load(cp.add(j) as *const v128);
+                let vs = v128_load(sp.add(j) as *const v128);
+                let tr = f32x4_sub(f32x4_mul(vr1, vc), f32x4_mul(vi1, vs));
+                let ti = f32x4_add(f32x4_mul(vr1, vs), f32x4_mul(vi1, vc));
+                v128_store(r0p.add(j) as *mut v128, f32x4_add(vr0, tr));
+                v128_store(i0p.add(j) as *mut v128, f32x4_add(vi0, ti));
+                v128_store(r1p.add(j) as *mut v128, f32x4_sub(vr0, tr));
+                v128_store(i1p.add(j) as *mut v128, f32x4_sub(vi0, ti));
+                j += 4;
+            }
+        }
+        tw += half;
+        half = step;
+    }
+
+    let mut r = 0usize;
+    let half_m = m / 2;
+    let bp = buf.as_mut_ptr();
+    while r < half_m {
+        let rb = m - 4 - r;
+        let u_lo = v128_load(re.as_ptr().add(r) as *const v128);
+        let v_lo = v128_load(im.as_ptr().add(r) as *const v128);
+        let c_lo = v128_load(post_cos.as_ptr().add(r) as *const v128);
+        let s_lo = v128_load(post_sin.as_ptr().add(r) as *const v128);
+        let even_lo = f32x4_sub(f32x4_mul(u_lo, c_lo), f32x4_mul(v_lo, s_lo));
+        let odd_lo = f32x4_add(f32x4_mul(u_lo, s_lo), f32x4_mul(v_lo, c_lo));
+
+        let u_hi = v128_load(re.as_ptr().add(rb) as *const v128);
+        let v_hi = v128_load(im.as_ptr().add(rb) as *const v128);
+        let c_hi = v128_load(post_cos.as_ptr().add(rb) as *const v128);
+        let s_hi = v128_load(post_sin.as_ptr().add(rb) as *const v128);
+        let even_hi = f32x4_sub(f32x4_mul(u_hi, c_hi), f32x4_mul(v_hi, s_hi));
+        let odd_hi = f32x4_add(f32x4_mul(u_hi, s_hi), f32x4_mul(v_hi, c_hi));
+
+        let odd_hi_rev = i32x4_shuffle::<3, 2, 1, 0>(odd_hi, odd_hi);
+        let odd_lo_rev = i32x4_shuffle::<3, 2, 1, 0>(odd_lo, odd_lo);
+
+        v128_store(bp.add(2 * r) as *mut v128, i32x4_shuffle::<0, 4, 1, 5>(even_lo, odd_hi_rev));
+        v128_store(bp.add(2 * r + 4) as *mut v128, i32x4_shuffle::<2, 6, 3, 7>(even_lo, odd_hi_rev));
+        v128_store(bp.add(2 * rb) as *mut v128, i32x4_shuffle::<0, 4, 1, 5>(even_hi, odd_lo_rev));
+        v128_store(bp.add(2 * rb + 4) as *mut v128, i32x4_shuffle::<2, 6, 3, 7>(even_hi, odd_lo_rev));
+        r += 4;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6340,5 +7059,107 @@ mod tests {
             })
             .sum();
         assert_eq!(n7_s, n7_r);
+    }
+
+    #[test]
+    fn fused_float_dct4_narrow_bands_and_ftz_guard_match_scalar() {
+        // 1. Verify ScopedFlushDenormals preserves exact caller MXCSR on x86_64
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let mut before = 0u32;
+            std::arch::asm!("stmxcsr [{}]", in(reg) &mut before, options(nostack, preserves_flags));
+            {
+                let _g = ScopedFlushDenormals::enter();
+                let mut inside = 0u32;
+                std::arch::asm!("stmxcsr [{}]", in(reg) &mut inside, options(nostack, preserves_flags));
+                assert_eq!(inside & 0x8040, 0x8040, "FTZ|DAZ must be active inside guard");
+            }
+            let mut after = 0u32;
+            std::arch::asm!("stmxcsr [{}]", in(reg) &mut after, options(nostack, preserves_flags));
+            assert_eq!(before, after, "MXCSR must be restored identically on drop");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _g = ScopedFlushDenormals::enter();
+        }
+
+        // 2. Verify fused float_dct4_core_simd against scalar for ShortEight (m=64) & Long (m=512)
+        for &m in &[64usize, 512] {
+            let mut re_s: Vec<f32> = (0..m).map(|i| ((i as f32) * 0.17).sin() * 0.9).collect();
+            let mut im_s: Vec<f32> = (0..m).map(|i| ((i as f32) * 0.23).cos() * 0.8).collect();
+            let mut re_r = re_s.clone();
+            let mut im_r = im_s.clone();
+            let mut fft_cos = Vec::with_capacity(m);
+            let mut fft_sin = Vec::with_capacity(m);
+            let mut half = 1usize;
+            while half < m {
+                for j in 0..half {
+                    let th = std::f64::consts::PI * (j as f64) / (half as f64);
+                    fft_cos.push(th.cos() as f32);
+                    fft_sin.push(th.sin() as f32);
+                }
+                half *= 2;
+            }
+            let post_cos: Vec<f32> = (0..m)
+                .map(|r| ((std::f64::consts::PI * (r as f64) / (2.0 * m as f64)).cos()) as f32)
+                .collect();
+            let post_sin: Vec<f32> = (0..m)
+                .map(|r| ((std::f64::consts::PI * (r as f64) / (2.0 * m as f64)).sin()) as f32)
+                .collect();
+            let mut buf_s = vec![0.0f32; 2 * m];
+            let mut buf_r = vec![0.0f32; 2 * m];
+            float_dct4_core_simd(&mut re_s, &mut im_s, &fft_cos, &fft_sin, &post_cos, &post_sin, &mut buf_s);
+            float_dct4_core_scalar(&mut re_r, &mut im_r, &fft_cos, &fft_sin, &post_cos, &post_sin, &mut buf_r);
+            for i in 0..2 * m {
+                assert!(
+                    (buf_s[i] - buf_r[i]).abs() < 2e-5,
+                    "float_dct4_core_simd mismatch at m={m}, i={i}: {} vs {}",
+                    buf_s[i],
+                    buf_r[i]
+                );
+            }
+        }
+
+        // 3. Verify narrow-band lengths (n = 2, 4, 5, 7, 12, 19) for dequantize / axpy / dot / sum_sq_zeros
+        for &len in &[2usize, 4, 5, 7, 12, 19] {
+            let zz: Vec<u32> = (0..len).map(|i| if i % 3 == 0 { 0 } else { (i * 17 + 1) as u32 }).collect();
+            let mut out_s = vec![0.0f32; len];
+            dequantize_band_utq_zigzag(&zz, 0.125, 0.58, &mut out_s);
+            for i in 0..len {
+                let u = zz[i];
+                let exp = if u == 0 {
+                    0.0
+                } else {
+                    let abs_qi = (u + 1) >> 1;
+                    let mag = (abs_qi as f32 + 0.02) * 0.125;
+                    if (u & 1) != 0 { -mag } else { mag }
+                };
+                assert!((out_s[i] - exp).abs() < 1e-6, "narrow dequantize mismatch len={len} i={i}");
+            }
+
+            let src: Vec<f32> = (0..len).map(|i| (i as f32) * 0.31 - 1.1).collect();
+            let mut dst_s: Vec<f32> = (0..len).map(|i| 0.5 - (i as f32) * 0.13).collect();
+            let dst_r: Vec<f32> = dst_s.iter().zip(&src).map(|(&d, &s)| d + (-0.375) * s).collect();
+            axpy_f32(&mut dst_s, &src, -0.375);
+            for i in 0..len {
+                assert!((dst_s[i] - dst_r[i]).abs() < 1e-5, "narrow axpy mismatch len={len} i={i}");
+            }
+
+            let (d_s, n_s) = dot_and_norm_f32(&src, &dst_r);
+            let d_r: f32 = src.iter().zip(&dst_r).map(|(&a, &b)| a * b).sum();
+            let n_r: f32 = src.iter().map(|&a| a * a).sum();
+            assert!((d_s - d_r).abs() < 1e-4 && (n_s - n_r).abs() < 1e-4);
+
+            let (sq_s, z_s) = sum_sq_and_zeros_f32(&out_s);
+            let sq_r: f32 = out_s.iter().map(|&x| x * x).sum();
+            let z_r = out_s.iter().filter(|&&x| x.abs() < 1e-12).count();
+            assert!((sq_s - sq_r).abs() <= 1e-5 * sq_r.max(1.0) && z_s == z_r);
+
+            let mut sc = vec![0.0f32; len];
+            scale_copy_f32(&mut sc, &src, 0.75);
+            for i in 0..len {
+                assert!((sc[i] - src[i] * 0.75).abs() < 1e-6);
+            }
+        }
     }
 }
