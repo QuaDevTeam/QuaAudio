@@ -22,8 +22,8 @@ pub mod wav;
 
 pub use bank::{
     build_solid_bank, build_solid_bank_with_level, create_qaar_stub, decode_bank_track,
-    list_solid_bank, BankTrackInput, BankTrackMeta, DecodedAudio, SolidBankArchive,
-    DEFAULT_SOLID_CHUNK_BUDGET,
+    list_solid_bank, probe_solid_bank, BankTrackInput, BankTrackMeta, DecodedAudio,
+    SolidBankArchive, DEFAULT_SOLID_CHUNK_BUDGET,
 };
 pub use format::{
     is_qaa, is_qaab, is_qaar, CodecMode, QaaHeader, QaarPointer, QuaAudioError, SamplePrecision,
@@ -34,6 +34,7 @@ pub use lossy::{
     decode_lossy_vbr_qaa, encode_lossy_quality_qaa, encode_lossy_quality_qaa_with_level,
     encode_lossy_vbr_qaa, encode_lossy_vbr_qaa_with_level, quality_to_global_q_db,
 };
+pub use parallel::{set_background_priority, with_max_threads};
 pub use stream::QaaStreamDecoder;
 pub use wav::{parse_wav, write_wav_exact, write_wav_pcm16, WavData};
 
@@ -695,6 +696,64 @@ mod tests {
                 el > er * 1.3,
                 "Left-panned spatial ILD must hold at {target_ratio}x"
             );
+        }
+    }
+
+    #[test]
+    fn solid_bank_parallel_batch_decode_probe_and_thread_limits_match_bit_for_bit() {
+        let sr = 44_100u32;
+        let n = 140_000usize; // >2 clusters per track to exercise parallel cluster decode
+        let freqs = [110.0f64, 220.0, 440.0, 880.0];
+        let keys = ["vocals", "drums", "bass", "keys"];
+        let tracks: Vec<BankTrackInput> = keys
+            .iter()
+            .zip(freqs)
+            .map(|(&k, f)| {
+                let mut pcm = vec![0i32; n * 2];
+                for i in 0..n {
+                    let t = i as f64 / sr as f64;
+                    let s =
+                        ((2.0 * std::f64::consts::PI * f * t).sin() * 4_000_000.0).round() as i32;
+                    pcm[i * 2] = s;
+                    pcm[i * 2 + 1] = -s / 2;
+                }
+                BankTrackInput {
+                    key: k.to_string(),
+                    sample_rate: sr,
+                    channels: 2,
+                    precision: SamplePrecision::Int24,
+                    mode: CodecMode::Lossless,
+                    pcm_i32: pcm,
+                    pcm_f32: Vec::new(),
+                }
+            })
+            .collect();
+
+        let (bank_par, metas_par) = build_solid_bank(&tracks, DEFAULT_SOLID_CHUNK_BUDGET).unwrap();
+        let (bank_ser, metas_ser) = with_max_threads(1, || {
+            build_solid_bank(&tracks, DEFAULT_SOLID_CHUNK_BUDGET).unwrap()
+        });
+        assert_eq!(bank_par, bank_ser);
+        assert_eq!(metas_par, metas_ser);
+
+        let probed =
+            probe_solid_bank(&mut std::io::Cursor::new(&bank_par), bank_par.len() as u64).unwrap();
+        assert_eq!(probed, metas_par);
+        assert!(probe_solid_bank(
+            &mut std::io::Cursor::new(&bank_par),
+            (bank_par.len() - 1) as u64,
+        )
+        .is_err());
+
+        let archive = SolidBankArchive::open(std::sync::Arc::from(bank_par)).unwrap();
+        let batch_full = archive.decode_tracks_f32_only(&keys).unwrap();
+        let batch_bounded = with_max_threads(2, || archive.decode_tracks_f32_only(&keys).unwrap());
+        let batch_serial = with_max_threads(1, || archive.decode_tracks_f32_only(&keys).unwrap());
+        for i in 0..keys.len() {
+            let single = archive.decode_track_f32_only(keys[i]).unwrap();
+            assert_eq!(batch_full[i].pcm_f32, single.pcm_f32);
+            assert_eq!(batch_bounded[i].pcm_f32, single.pcm_f32);
+            assert_eq!(batch_serial[i].pcm_f32, single.pcm_f32);
         }
     }
 }

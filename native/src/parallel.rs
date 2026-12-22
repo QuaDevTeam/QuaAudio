@@ -11,13 +11,57 @@ mod imp {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::panic::{self, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock};
     use std::thread;
 
     thread_local! {
         static IN_WORKER: Cell<bool> = const { Cell::new(false) };
+        /// `0` means unlimited (use all pool workers); `k >= 1` caps total threads
+        /// (including the caller) participating in a parallel call to `k`.
+        static THREAD_LIMIT: Cell<usize> = const { Cell::new(0) };
     }
+
+    static BACKGROUND_PRIORITY: AtomicBool = AtomicBool::new(false);
+
+    /// Request background/utility thread QoS for QuaAudio worker threads spawned
+    /// after this call (macOS `QOS_CLASS_UTILITY`; no-op on other platforms).
+    pub fn set_background_priority(enabled: bool) {
+        BACKGROUND_PRIORITY.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Cap the maximum number of threads (including the caller) used by QuaAudio
+    /// parallel operations within `f`. Passing `1` runs strictly inline on the
+    /// caller thread without spawning or waking pool workers. Passing `0` restores
+    /// the default full-pool concurrency.
+    pub fn with_max_threads<T>(max_threads: usize, f: impl FnOnce() -> T) -> T {
+        struct Reset(usize);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                THREAD_LIMIT.set(self.0);
+            }
+        }
+        let prev = THREAD_LIMIT.replace(max_threads);
+        let _reset = Reset(prev);
+        f()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_worker_priority() {
+        if !BACKGROUND_PRIORITY.load(Ordering::Relaxed) {
+            return;
+        }
+        extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: `0x11` is Darwin `QOS_CLASS_UTILITY` with relative priority 0.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(0x11, 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn apply_worker_priority() {}
 
     struct WorkerGuard;
     impl Drop for WorkerGuard {
@@ -29,6 +73,8 @@ mod imp {
     struct Job {
         next: AtomicUsize,
         count: usize,
+        max_extra: usize,
+        attached: AtomicUsize,
         active: Mutex<usize>,
         done_cv: Condvar,
         func: *const (),
@@ -43,9 +89,14 @@ mod imp {
     struct JobPtr(*const Job);
     unsafe impl Send for JobPtr {}
 
+    struct PoolState {
+        queue: VecDeque<JobPtr>,
+        spawned: usize,
+    }
+
     struct SharedPool {
-        num_workers: usize,
-        queue: Mutex<VecDeque<JobPtr>>,
+        max_workers: usize,
+        state: Mutex<PoolState>,
         cv: Condvar,
     }
 
@@ -55,42 +106,71 @@ mod imp {
             let hw = thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1);
-            let num_workers = hw.saturating_sub(1).min(15);
-            let pool = std::sync::Arc::new(SharedPool {
-                num_workers,
-                queue: Mutex::new(VecDeque::new()),
+            let max_workers = hw.saturating_sub(1).min(15);
+            std::sync::Arc::new(SharedPool {
+                max_workers,
+                state: Mutex::new(PoolState {
+                    queue: VecDeque::new(),
+                    spawned: 0,
+                }),
                 cv: Condvar::new(),
-            });
-            for w in 0..num_workers {
-                let p = std::sync::Arc::clone(&pool);
-                let _ = thread::Builder::new()
-                    .name(format!("quaaudio-w{w}"))
-                    .spawn(move || worker_loop(p));
-            }
-            pool
+            })
         })
     }
 
+    fn ensure_workers(pool: &std::sync::Arc<SharedPool>, st: &mut PoolState, desired: usize) {
+        let target = desired.min(pool.max_workers);
+        while st.spawned < target {
+            let w = st.spawned;
+            let p = std::sync::Arc::clone(pool);
+            if thread::Builder::new()
+                .name(format!("quaaudio-w{w}"))
+                .spawn(move || worker_loop(p))
+                .is_ok()
+            {
+                st.spawned += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
     fn worker_loop(pool: std::sync::Arc<SharedPool>) {
+        apply_worker_priority();
         loop {
             let (job_ptr, first_idx) = {
-                let mut q = pool.queue.lock().unwrap();
+                let mut st = pool.state.lock().unwrap();
                 loop {
-                    if let Some(&jp) = q.front() {
+                    let mut found = None;
+                    let mut i = 0;
+                    while i < st.queue.len() {
+                        let jp = st.queue[i];
                         let job = unsafe { &*jp.0 };
+                        if job.next.load(Ordering::Relaxed) >= job.count {
+                            st.queue.remove(i);
+                            continue;
+                        }
+                        if job.attached.load(Ordering::Relaxed) >= job.max_extra {
+                            i += 1;
+                            continue;
+                        }
                         let idx = job.next.fetch_add(1, Ordering::Relaxed);
                         if idx < job.count {
+                            job.attached.fetch_add(1, Ordering::Relaxed);
                             // Register as active BEFORE releasing queue lock so caller cannot drop Job.
                             let mut act = job.active.lock().unwrap();
                             *act += 1;
                             drop(act);
-                            break (jp, idx);
+                            found = Some((jp, idx));
+                            break;
                         } else {
-                            q.pop_front();
-                            continue;
+                            st.queue.remove(i);
                         }
                     }
-                    q = pool.cv.wait(q).unwrap();
+                    if let Some(work) = found {
+                        break work;
+                    }
+                    st = pool.cv.wait(st).unwrap();
                 }
             };
 
@@ -129,19 +209,31 @@ mod imp {
 
     #[allow(dead_code)]
     pub fn max_threads() -> usize {
-        shared_pool().num_workers + 1
+        let limit = THREAD_LIMIT.get();
+        let hw = shared_pool().max_workers + 1;
+        if limit == 0 {
+            hw
+        } else {
+            limit.min(hw)
+        }
     }
 
     #[inline]
     pub fn par_for<F: Fn(usize) + Sync>(count: usize, f: F) {
-        if count <= 1 || IN_WORKER.get() {
+        let limit = THREAD_LIMIT.get();
+        if count <= 1 || IN_WORKER.get() || limit == 1 {
             for i in 0..count {
                 f(i);
             }
             return;
         }
         let pool = shared_pool();
-        if pool.num_workers == 0 {
+        let max_extra = if limit == 0 {
+            pool.max_workers
+        } else {
+            (limit - 1).min(pool.max_workers)
+        };
+        if max_extra == 0 {
             for i in 0..count {
                 f(i);
             }
@@ -156,6 +248,8 @@ mod imp {
         let job = Job {
             next: AtomicUsize::new(0),
             count,
+            max_extra,
+            attached: AtomicUsize::new(0),
             active: Mutex::new(0),
             done_cv: Condvar::new(),
             func: (&f as *const F) as *const (),
@@ -163,13 +257,14 @@ mod imp {
             panic: Mutex::new(None),
         };
         let jp = JobPtr(&job as *const Job);
+        let wake = (count - 1).min(max_extra);
 
         {
-            let mut q = pool.queue.lock().unwrap();
-            q.push_back(jp);
+            let mut st = pool.state.lock().unwrap();
+            ensure_workers(pool, &mut st, wake);
+            st.queue.push_back(jp);
         }
-        let wake = (count - 1).min(pool.num_workers);
-        if wake >= pool.num_workers {
+        if wake >= pool.max_workers {
             pool.cv.notify_all();
         } else {
             for _ in 0..wake {
@@ -193,9 +288,9 @@ mod imp {
 
         // Remove job from global queue if still present so no new worker can attach.
         {
-            let mut q = pool.queue.lock().unwrap();
-            if let Some(pos) = q.iter().position(|x| x.0 == jp.0) {
-                q.remove(pos);
+            let mut st = pool.state.lock().unwrap();
+            if let Some(pos) = st.queue.iter().position(|x| x.0 == jp.0) {
+                st.queue.remove(pos);
             }
         }
 
@@ -225,6 +320,14 @@ mod imp {
     }
 
     #[inline]
+    pub fn set_background_priority(_enabled: bool) {}
+
+    #[inline]
+    pub fn with_max_threads<T>(_max_threads: usize, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+
+    #[inline]
     pub fn par_for<F: Fn(usize) + Sync>(count: usize, f: F) {
         for i in 0..count {
             f(i);
@@ -232,7 +335,7 @@ mod imp {
     }
 }
 
-pub use imp::par_for;
+pub use imp::{par_for, set_background_priority, with_max_threads};
 
 /// Execute `f(i, &mut slice[i])` in parallel across all elements of `slice`.
 pub fn par_for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(slice: &mut [T], f: F) {
