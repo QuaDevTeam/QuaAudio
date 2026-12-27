@@ -8,17 +8,18 @@ use std::process::{Command, ExitCode};
 use quaaudio::{
     build_solid_bank_with_level, decode_bank_track, decode_qaa, encode_lossless_qaa_with_level,
     encode_lossy_quality_qaa_with_level, encode_lossy_vbr_qaa_with_level, is_qaa, is_qaab,
-    list_solid_bank, parse_wav, write_wav_exact, BankTrackInput, CodecMode, CompressionLevel,
-    QaaHeader, QuaAudioError, SamplePrecision, WavData, DEFAULT_SOLID_CHUNK_BUDGET,
+    list_solid_bank, parse_wav, resample_wav_data, write_wav_exact, BankTrackInput, CodecMode,
+    CompressionLevel, QaaHeader, QuaAudioError, SamplePrecision, WavData,
+    DEFAULT_SOLID_CHUNK_BUDGET,
 };
 
 fn print_usage() {
     eprintln!(
         "QuaAudio Cleanroom Codec & Solid Bank Tool v0.1.0\n\
          Usage:\n  \
-           quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N> | --quality <0..1>] [--high-compression] [--no-solid]\n  \
+           quaaudio encode <input> -o <output.qaa> [--lossless | --lossy] [--ratio <N> | --quality <0..1>] [--sample-rate <HZ>] [--channels <N>] [--high-compression] [--no-solid]\n  \
            quaaudio decode <input.qaa> -o <output.wav>\n  \
-           quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N> | --quality <0..1>] [--high-compression]\n  \
+           quaaudio bank <dir_or_files...> -o <output.qaab> [--lossless | --lossy] [--ratio <N> | --quality <0..1>] [--sample-rate <HZ>] [--channels <N>] [--high-compression]\n  \
            quaaudio extract <input.qaab> <track_key> -o <output.wav>\n  \
            quaaudio info <input.qaa|input.qaab>"
     );
@@ -124,6 +125,8 @@ fn run() -> Result<(), String> {
             let mut lossy = false;
             let mut ratio = 8.0f32;
             let mut quality: Option<f32> = None;
+            let mut target_sr: Option<u32> = None;
+            let mut target_ch: Option<u8> = None;
             let mut level = CompressionLevel::Standard;
             let mut solid = true;
 
@@ -163,6 +166,24 @@ fn run() -> Result<(), String> {
                         }
                         quality = Some(q);
                     }
+                    "-r" | "--sample-rate" => {
+                        i += 1;
+                        let sr = args
+                            .get(i)
+                            .ok_or("missing value for --sample-rate")?
+                            .parse::<u32>()
+                            .map_err(|_| "invalid integer for --sample-rate")?;
+                        target_sr = Some(sr);
+                    }
+                    "-c" | "--channels" => {
+                        i += 1;
+                        let ch = args
+                            .get(i)
+                            .ok_or("missing value for --channels")?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid integer for --channels")?;
+                        target_ch = Some(ch);
+                    }
                     "--no-solid" => solid = false,
                     s if !s.starts_with('-') && input.is_none() => input = Some(PathBuf::from(s)),
                     other => return Err(format!("unknown argument: {other}")),
@@ -172,7 +193,9 @@ fn run() -> Result<(), String> {
 
             let in_path = input.ok_or("missing input audio path")?;
             let out_path = output.unwrap_or_else(|| in_path.with_extension("qaa"));
-            let wav = load_audio_file(&in_path).map_err(|e| e.to_string())?;
+            let loaded = load_audio_file(&in_path).map_err(|e| e.to_string())?;
+            let wav =
+                resample_wav_data(&loaded, target_sr, target_ch).map_err(|e| e.to_string())?;
             let raw_pcm_bytes = (wav.pcm_f32.len() / wav.channels as usize)
                 * (wav.channels as usize)
                 * wav.precision.bytes_per_sample();
@@ -281,6 +304,8 @@ fn run() -> Result<(), String> {
             let mut lossy = false;
             let mut ratio = 8.0f32;
             let mut quality: Option<f32> = None;
+            let mut target_sr: Option<u32> = None;
+            let mut target_ch: Option<u8> = None;
             let mut level = CompressionLevel::Standard;
             let mut i = 1;
             while i < args.len() {
@@ -317,6 +342,24 @@ fn run() -> Result<(), String> {
                             return Err("--quality must be in [0.0, 1.0]".into());
                         }
                         quality = Some(q);
+                    }
+                    "-r" | "--sample-rate" => {
+                        i += 1;
+                        let sr = args
+                            .get(i)
+                            .ok_or("missing value for --sample-rate")?
+                            .parse::<u32>()
+                            .map_err(|_| "invalid integer for --sample-rate")?;
+                        target_sr = Some(sr);
+                    }
+                    "-c" | "--channels" => {
+                        i += 1;
+                        let ch = args
+                            .get(i)
+                            .ok_or("missing value for --channels")?
+                            .parse::<u8>()
+                            .map_err(|_| "invalid integer for --channels")?;
+                        target_ch = Some(ch);
                     }
                     s if !s.starts_with('-') => sources.push(PathBuf::from(s)),
                     other => return Err(format!("unknown argument: {other}")),
@@ -358,7 +401,9 @@ fn run() -> Result<(), String> {
             let mut inputs = Vec::with_capacity(discovered.len());
             let mut total_pcm_bytes = 0usize;
             for (key, path) in discovered {
-                let wav = load_audio_file(&path).map_err(|e| format!("{key}: {e}"))?;
+                let loaded = load_audio_file(&path).map_err(|e| format!("{key}: {e}"))?;
+                let wav = resample_wav_data(&loaded, target_sr, target_ch)
+                    .map_err(|e| format!("{key}: {e}"))?;
                 total_pcm_bytes += (wav.pcm_f32.len() / wav.channels as usize)
                     * (wav.channels as usize)
                     * wav.precision.bytes_per_sample();

@@ -41,6 +41,16 @@ export interface QuaAudioEncodeOptions {
    * input quantizes `[-1, 1]` to that bit depth first. `'int32'` stores full 32-bit integers.
    */
   precision?: QuaAudioSamplePrecision
+  /**
+   * Optional target output sample rate in Hz (`1..768000`). When set and different from the source
+   * sample rate, resamples via QuaAudio's cleanroom Kaiser-windowed sinc resampler before encoding.
+   */
+  targetSampleRate?: number
+  /**
+   * Optional target output channel count (`1..8`). When set and different from the source channel
+   * count, remixes cleanly alongside resampling before encoding.
+   */
+  targetChannels?: number
 }
 
 export interface QuaAudioHeaderInfo {

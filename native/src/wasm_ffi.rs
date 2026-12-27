@@ -11,8 +11,9 @@ use crate::format::{CodecMode, QaaHeader};
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
 use crate::{
     build_solid_bank_with_level, encode_lossless_qaa_with_level,
-    encode_lossy_quality_qaa_with_level, encode_lossy_vbr_qaa_with_level, BankTrackInput,
-    CompressionLevel, SamplePrecision, DEFAULT_SOLID_CHUNK_BUDGET,
+    encode_lossy_quality_qaa_with_level, encode_lossy_vbr_qaa_with_level, resample_interleaved_f32,
+    resample_wav_data, write_wav_exact, BankTrackInput, CompressionLevel, SamplePrecision,
+    DEFAULT_SOLID_CHUNK_BUDGET,
 };
 use crate::{decode_qaa_planar_f32, interleaved_f32_to_planar, QaaStreamDecoder};
 
@@ -389,11 +390,49 @@ pub unsafe extern "C" fn qaa_encode_wav_bytes_with_level(
     solid_clusters: u32,
     level: u32,
 ) -> i32 {
+    qaa_encode_wav_bytes_resampled(
+        wav_ptr,
+        wav_len,
+        mode,
+        target_ratio,
+        solid_clusters,
+        level,
+        0,
+        0,
+    )
+}
+
+/// Encode a WAV byte buffer into `.qaa`, optionally resampling (`dst_sample_rate > 0`)
+/// and/or remixing channels (`dst_channels > 0`) first via the cleanroom Kaiser-sinc resampler.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_encode_wav_bytes_resampled(
+    wav_ptr: *const u8,
+    wav_len: usize,
+    mode: u32,
+    target_ratio: f32,
+    solid_clusters: u32,
+    level: u32,
+    dst_sample_rate: u32,
+    dst_channels: u32,
+) -> i32 {
     let Some(level) = compression_level(level) else {
         return set_err("invalid compression level");
     };
     let wav_bytes = std::slice::from_raw_parts(wav_ptr, wav_len);
-    let wav = match crate::wav::parse_wav(wav_bytes) {
+    let parsed = match crate::wav::parse_wav(wav_bytes) {
+        Ok(w) => w,
+        Err(e) => return set_err(e.to_string()),
+    };
+    let target_sr = (dst_sample_rate > 0).then_some(dst_sample_rate);
+    let target_ch = if dst_channels == 0 {
+        None
+    } else if dst_channels <= 8 {
+        Some(dst_channels as u8)
+    } else {
+        return set_err(format!("unsupported target channel count {dst_channels}"));
+    };
+    let wav = match resample_wav_data(&parsed, target_sr, target_ch) {
         Ok(w) => w,
         Err(e) => return set_err(e.to_string()),
     };
@@ -444,6 +483,95 @@ pub unsafe extern "C" fn qaa_encode_wav_bytes_with_level(
         }
         Err(e) => set_err(e.to_string()),
     }
+}
+
+/// Resample and/or remix interleaved `f32` PCM inside WASM, storing output in `last_f32`.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_resample_pcm_f32(
+    pcm_ptr: *const f32,
+    sample_values_len: usize,
+    src_channels: u32,
+    dst_channels: u32,
+    src_sample_rate: u32,
+    dst_sample_rate: u32,
+) -> i32 {
+    if src_channels == 0 || src_channels > 8 || dst_channels == 0 || dst_channels > 8 {
+        return set_err("unsupported channel count for qaa_resample_pcm_f32");
+    }
+    let pcm = std::slice::from_raw_parts(pcm_ptr, sample_values_len);
+    match resample_interleaved_f32(
+        pcm,
+        src_channels as u8,
+        dst_channels as u8,
+        src_sample_rate,
+        dst_sample_rate,
+    ) {
+        Ok(out) => {
+            let frames = (out.len() / (dst_channels as usize)) as u64;
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.sample_rate = dst_sample_rate;
+                st.channels = dst_channels;
+                st.total_samples = frames;
+                st.precision = SamplePrecision::Float32 as u32;
+                st.mode = 0;
+                st.last_f32 = out;
+                st.last_i32 = Vec::new();
+                st.has_exact_i32 = false;
+                st.last_error.clear();
+            });
+            0
+        }
+        Err(e) => set_err(e.to_string()),
+    }
+}
+
+/// Parse a WAV byte buffer, optionally resample (`dst_sample_rate > 0`) and/or remix
+/// (`dst_channels > 0`), and emit exact WAV bytes into `last_bytes` (plus metadata).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-encoder"))]
+#[no_mangle]
+pub unsafe extern "C" fn qaa_resample_wav_bytes(
+    wav_ptr: *const u8,
+    wav_len: usize,
+    dst_sample_rate: u32,
+    dst_channels: u32,
+) -> i32 {
+    let wav_bytes = std::slice::from_raw_parts(wav_ptr, wav_len);
+    let parsed = match crate::wav::parse_wav(wav_bytes) {
+        Ok(w) => w,
+        Err(e) => return set_err(e.to_string()),
+    };
+    let target_sr = (dst_sample_rate > 0).then_some(dst_sample_rate);
+    let target_ch = if dst_channels == 0 {
+        None
+    } else if dst_channels <= 8 {
+        Some(dst_channels as u8)
+    } else {
+        return set_err(format!("unsupported target channel count {dst_channels}"));
+    };
+    let wav = match resample_wav_data(&parsed, target_sr, target_ch) {
+        Ok(w) => w,
+        Err(e) => return set_err(e.to_string()),
+    };
+    let out_wav = write_wav_exact(
+        wav.sample_rate,
+        wav.channels,
+        wav.precision,
+        Some(&wav.pcm_i32),
+        &wav.pcm_f32,
+    );
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.sample_rate = wav.sample_rate;
+        st.channels = wav.channels as u32;
+        st.total_samples = (wav.pcm_i32.len() / (wav.channels as usize)) as u64;
+        st.precision = wav.precision as u32;
+        st.mode = 0;
+        st.last_bytes = out_wav;
+        st.last_error.clear();
+    });
+    0
 }
 
 /// Inspect `.qaa` header without decoding samples.

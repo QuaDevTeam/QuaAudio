@@ -16,6 +16,8 @@ import {
   QAA_MIME_TYPE,
   QAAB_MIME_TYPE,
   QAAR_MIME_TYPE,
+  resamplePcm,
+  resampleWavBytes,
 } from './index.js'
 
 export { QAA_MIME_TYPE, QAAB_MIME_TYPE, QAAR_MIME_TYPE }
@@ -92,6 +94,15 @@ export interface QuaAudioQuackOptions extends QuaAudioEncodeOptions {
    * Optional source-relative directory/file prefixes to include.
    */
   paths?: string[]
+  /**
+   * Optional target output sample rate in Hz (`1..768000`). Alias for `targetSampleRate`.
+   * Resamples via QuaAudio's cleanroom Kaiser-windowed sinc resampler before encoding.
+   */
+  sampleRate?: number
+  /**
+   * Optional target output channel count (`1..8`). Alias for `targetChannels`.
+   */
+  channels?: number
   /**
    * Path to `ffmpeg` executable used when decoding `.ogg`/`.mp3`/`.flac`/`.m4a` sources to lossless WAV PCM.
    * Defaults to `'ffmpeg'`.
@@ -173,6 +184,122 @@ function parseWavQuickMeta(wavBytes: Uint8Array): {
         : bitsPerSample <= 24 ? 'int24' : 'int32'
 
   return { sampleRate, channels, totalSamples, precision }
+}
+
+/**
+ * Decode a standard PCM/IEEE-Float RIFF/WAVE buffer (8/16/24/32-bit int or 32-bit float) into
+ * interleaved `Float32Array` samples, optionally resampling and/or remixing via QuaAudio's
+ * cleanroom Kaiser-windowed sinc resampler. Returns `null` if the WAV uses a non-PCM compression tag.
+ */
+export async function decodeWavBytesToFloat32Pcm(
+  wavBytes: Uint8Array,
+  options: { targetSampleRate?: number, targetChannels?: number } = {},
+): Promise<{ samples: Float32Array, sampleRate: number, channels: number } | null> {
+  if (!isWavBuffer(wavBytes)) {
+    return null
+  }
+  const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength)
+  let pos = 12
+  let fmtTag = 0
+  let channels = 0
+  let sampleRate = 0
+  let bitsPerSample = 0
+  let dataOffset = -1
+  let dataBytes = 0
+
+  while (pos + 8 <= wavBytes.byteLength) {
+    const id = String.fromCharCode(
+      wavBytes[pos]!,
+      wavBytes[pos + 1]!,
+      wavBytes[pos + 2]!,
+      wavBytes[pos + 3]!,
+    )
+    const size = view.getUint32(pos + 4, true)
+    pos += 8
+    if (id === 'fmt ' && size >= 16) {
+      fmtTag = view.getUint16(pos, true)
+      channels = view.getUint16(pos + 2, true)
+      sampleRate = view.getUint32(pos + 4, true)
+      bitsPerSample = view.getUint16(pos + 14, true)
+      if (fmtTag === 0xFFFE && size >= 40) {
+        fmtTag = view.getUint16(pos + 24, true)
+      }
+    }
+    else if (id === 'data') {
+      dataOffset = pos
+      dataBytes = Math.min(size, wavBytes.byteLength - pos)
+      break
+    }
+    pos += size + (size & 1)
+  }
+
+  if (
+    dataOffset < 0
+    || channels < 1
+    || channels > 8
+    || sampleRate < 1
+    || sampleRate > 768_000
+    || !(
+      (fmtTag === 1 && (bitsPerSample === 8 || bitsPerSample === 16 || bitsPerSample === 24 || bitsPerSample === 32))
+      || (fmtTag === 3 && bitsPerSample === 32)
+    )
+  ) {
+    return null
+  }
+
+  const bytesPerSample = bitsPerSample >> 3
+  const frameSize = channels * bytesPerSample
+  const frames = Math.floor(dataBytes / frameSize)
+  const totalValues = frames * channels
+  const raw = new Float32Array(totalValues)
+  let p = dataOffset
+
+  if (fmtTag === 3 && bitsPerSample === 32) {
+    for (let i = 0; i < totalValues; i++, p += 4) {
+      const v = view.getFloat32(p, true)
+      raw[i] = Number.isFinite(v) ? v : 0
+    }
+  }
+  else if (bitsPerSample === 16) {
+    for (let i = 0; i < totalValues; i++, p += 2) {
+      raw[i] = view.getInt16(p, true) / 32768
+    }
+  }
+  else if (bitsPerSample === 24) {
+    for (let i = 0; i < totalValues; i++, p += 3) {
+      const u = wavBytes[p]! | (wavBytes[p + 1]! << 8) | (wavBytes[p + 2]! << 16)
+      const s = (u << 8) >> 8
+      raw[i] = s / 8388608
+    }
+  }
+  else if (bitsPerSample === 32) {
+    for (let i = 0; i < totalValues; i++, p += 4) {
+      raw[i] = view.getInt32(p, true) / 2147483648
+    }
+  }
+  else {
+    for (let i = 0; i < totalValues; i++, p += 1) {
+      raw[i] = (wavBytes[p]! - 128) / 128
+    }
+  }
+
+  const dstRate = options.targetSampleRate ?? sampleRate
+  const dstChannels = options.targetChannels ?? channels
+  if (dstRate === sampleRate && dstChannels === channels) {
+    return { samples: raw, sampleRate, channels }
+  }
+
+  const resampled = await resamplePcm(raw, {
+    sampleRate,
+    targetSampleRate: dstRate,
+    channels,
+    targetChannels: dstChannels,
+  })
+  return {
+    samples: resampled.pcm,
+    sampleRate: resampled.sampleRate,
+    channels: resampled.channels,
+  }
 }
 
 /**
@@ -274,12 +401,16 @@ export async function transcodeAudioBufferToQaa(
   const targetRatio = options.targetRatio ?? 8.0
   const quality = options.quality
   const solid = options.solid !== false
+  const targetSampleRate = options.targetSampleRate ?? options.sampleRate
+  const targetChannels = options.targetChannels ?? options.channels
 
   if (isQuaAudio(input)) {
     const existing = inspectQuaAudio(input)
     if (
       existing.mode === mode
       && existing.solidClusters === solid
+      && (targetSampleRate === undefined || existing.sampleRate === targetSampleRate)
+      && (targetChannels === undefined || existing.channels === targetChannels)
       && (mode === 'lossless' || (quality === undefined && Math.abs((existing.targetRatio ?? 8) - targetRatio) < 0.05))
     ) {
       const buf = Buffer.from(input.buffer, input.byteOffset, input.byteLength)
@@ -298,6 +429,8 @@ export async function transcodeAudioBufferToQaa(
     quality,
     compressionLevel: options.compressionLevel,
     solid,
+    targetSampleRate,
+    targetChannels,
   })
   const info = inspectQuaAudio(qaaBytes)
   return {
@@ -330,6 +463,8 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
   const streamThresholdSeconds = options.streamThresholdSeconds ?? 15
   const maxBankRawBytes = options.maxBankRawBytes ?? 8 * 1024 * 1024
   const allowPassthrough = options.allowPassthroughOnDecodeError === true
+  const targetSampleRate = options.targetSampleRate ?? options.sampleRate
+  const targetChannels = options.targetChannels ?? options.channels
 
   const audioIndices: number[] = []
   for (let i = 0; i < assets.length; i++) {
@@ -389,7 +524,17 @@ export async function packAudioAssetsIntoSolidBank<T extends QuackAssetLike>(
       throw err
     }
 
-    const meta = parseWavQuickMeta(wavBytes)
+    let meta = parseWavQuickMeta(wavBytes)
+    if (
+      (targetSampleRate !== undefined && meta.sampleRate !== targetSampleRate)
+      || (targetChannels !== undefined && meta.channels !== targetChannels)
+    ) {
+      wavBytes = await resampleWavBytes(wavBytes, {
+        sampleRate: targetSampleRate,
+        channels: targetChannels,
+      })
+      meta = parseWavQuickMeta(wavBytes)
+    }
     const duration = meta.sampleRate > 0 ? meta.totalSamples / meta.sampleRate : 0
     const bytesPerSample = meta.precision === 'int8' ? 1 : meta.precision === 'int16' ? 2 : meta.precision === 'int24' ? 3 : 4
     const rawPcmBytes = meta.totalSamples * meta.channels * bytesPerSample

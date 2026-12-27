@@ -25,6 +25,10 @@ pub use bank::{
     list_solid_bank, probe_solid_bank, BankTrackInput, BankTrackMeta, DecodedAudio,
     SolidBankArchive, DEFAULT_SOLID_CHUNK_BUDGET,
 };
+pub use dsp::resample::{
+    quantize_f32_to_pcm_i32, remix_interleaved_f32, resample_interleaved_f32, resample_planar_f32,
+    resample_single_channel_f32, resample_wav_data, resampled_frame_count,
+};
 pub use format::{
     is_qaa, is_qaab, is_qaar, CodecMode, QaaHeader, QaarPointer, QuaAudioError, SamplePrecision,
     QAAB_MAGIC, QAAR_MAGIC, QAA_MAGIC,

@@ -13,12 +13,16 @@ import {
   isQuaAudioBank,
   isQuaAudioPointer,
   parseQuaAudioPointer,
+  resamplePcm,
+  resampleWavBytes,
   unmountSolidBank,
 } from '../src/index.js'
 import {
+  decodeWavBytesToFloat32Pcm,
   packAudioAssetsIntoSolidBank,
   QUA_AUDIO_SOLID_BANK_NAME,
   QuaAudioPlugin,
+  transcodeAudioBufferToQaa,
 } from '../src/quack.js'
 import { decodeQuaAudioToAudioBuffer, openQuaAudioWebStream } from '../src/web-audio.js'
 import { getQuaAudioWasmSync } from '../src/wasm-loader.js'
@@ -404,5 +408,149 @@ describe('@quajs/quaaudio cleanroom WASM codec & solid bank', () => {
     stream.close()
     expect(stream.closed).toBe(true)
     expect(wasm.qaa_last_f32_len()).toBe(0)
+  })
+
+  it('resamples PCM, WAV, standalone .qaa, and solid .qaab banks with anti-aliasing and >96 dB passband SNR', async () => {
+    // 1. 44.1 kHz -> 48 kHz passband accuracy & SNR
+    const srcRate = 44_100
+    const dstRate = 48_000
+    const inFrames = srcRate
+    const sine44k = new Float32Array(inFrames)
+    for (let i = 0; i < inFrames; i++) {
+      sine44k[i] = Math.sin((2 * Math.PI * 1000 * i) / srcRate) * 0.75
+    }
+
+    const resampled = await resamplePcm(sine44k, {
+      sampleRate: srcRate,
+      targetSampleRate: dstRate,
+      channels: 1,
+    })
+    expect(resampled.sampleRate).toBe(dstRate)
+    expect(resampled.channels).toBe(1)
+    expect(resampled.totalSamples).toBe(dstRate)
+
+    let sigSq = 0
+    let errSq = 0
+    for (let m = 256; m < dstRate - 256; m++) {
+      const exact = Math.sin((2 * Math.PI * 1000 * m) / dstRate) * 0.75
+      const diff = resampled.pcm[m]! - exact
+      sigSq += exact * exact
+      errSq += diff * diff
+    }
+    const snrDb = 10 * Math.log10(sigSq / Math.max(errSq, 1e-30))
+    expect(snrDb).toBeGreaterThan(96)
+
+    // 2. Downsampling 48 kHz -> 16 kHz anti-aliasing check (12 kHz ultrasonic tone above 8 kHz Nyquist)
+    const highTone = new Float32Array(48_000)
+    for (let i = 0; i < highTone.length; i++) {
+      highTone[i] = Math.sin((2 * Math.PI * 12_000 * i) / 48_000) * 0.8
+    }
+    const down = await resamplePcm(highTone, {
+      sampleRate: 48_000,
+      targetSampleRate: 16_000,
+      channels: 1,
+    })
+    expect(down.totalSamples).toBe(16_000)
+    let peakAlias = 0
+    for (let i = 200; i < down.pcm.length - 200; i++) {
+      peakAlias = Math.max(peakAlias, Math.abs(down.pcm[i]!))
+    }
+    expect(20 * Math.log10(Math.max(peakAlias, 1e-12))).toBeLessThan(-85)
+
+    // 3. Stereo 48 kHz WAV -> Mono 24 kHz WAV / QAA / Solid Bank
+    const stereo48 = new Int16Array(24_000 * 2) // 0.5s stereo @ 48kHz
+    for (let i = 0; i < 24_000; i++) {
+      const s = Math.round(Math.sin((2 * Math.PI * 440 * i) / 48_000) * 16_000)
+      stereo48[i * 2] = s
+      stereo48[i * 2 + 1] = s
+    }
+    const wav48 = encodeDecodedToWav({
+      sampleRate: 48_000,
+      channels: 2,
+      totalSamples: 24_000,
+      durationSeconds: 0.5,
+      mode: 'lossless',
+      precision: 'int16',
+      interleavedF32: Float32Array.from(stereo48, v => v / 32768),
+      channelData: [new Float32Array(24_000), new Float32Array(24_000)],
+      exactPcmI32: Int32Array.from(stereo48),
+    })
+
+    const wav24Mono = await resampleWavBytes(wav48, { sampleRate: 24_000, channels: 1 })
+    const parsed24 = await decodeWavBytesToFloat32Pcm(wav24Mono)
+    expect(parsed24).not.toBeNull()
+    expect(parsed24!.sampleRate).toBe(24_000)
+    expect(parsed24!.channels).toBe(1)
+    expect(parsed24!.samples.length).toBe(12_000)
+
+    const qaaResampled = await encodeWavToQuaAudio(wav48, {
+      mode: 'lossless',
+      targetSampleRate: 24_000,
+      targetChannels: 1,
+    })
+    const qaaInfo = inspectQuaAudio(qaaResampled)
+    expect(qaaInfo.sampleRate).toBe(24_000)
+    expect(qaaInfo.channels).toBe(1)
+    expect(qaaInfo.totalSamples).toBe(12_000)
+
+    // Re-transcoding an existing 24 kHz .qaa to 16 kHz must NOT passthrough-skip resampling
+    const reTranscoded = await transcodeAudioBufferToQaa(qaaResampled, {
+      mode: 'lossless',
+      sampleRate: 16_000,
+    })
+    expect(reTranscoded.info.sampleRate).toBe(16_000)
+    expect(reTranscoded.info.totalSamples).toBe(8_000)
+
+    // Solid bank bundling unifies mixed 44.1 kHz & 48 kHz assets when sampleRate is set
+    const wav44 = encodeDecodedToWav({
+      sampleRate: 44_100,
+      channels: 1,
+      totalSamples: 22_050,
+      durationSeconds: 0.5,
+      mode: 'lossless',
+      precision: 'int16',
+      interleavedF32: new Float32Array(22_050),
+      channelData: [new Float32Array(22_050)],
+      exactPcmI32: new Int32Array(22_050),
+    })
+    const packed = await packAudioAssetsIntoSolidBank(
+      [
+        {
+          name: 'a.wav',
+          path: 'audio/a.wav',
+          relativePath: 'audio/a.wav',
+          size: wav48.byteLength,
+          hash: 'a',
+          type: 'audio',
+          locales: ['default'],
+          content: wav48,
+        },
+        {
+          name: 'b.wav',
+          path: 'audio/b.wav',
+          relativePath: 'audio/b.wav',
+          size: wav44.byteLength,
+          hash: 'b',
+          type: 'audio',
+          locales: ['default'],
+          content: wav44,
+        },
+      ],
+      { sampleRate: 24_000, channels: 1 },
+    )
+    const ptrA = parseQuaAudioPointer(packed[0]!.content!)
+    const ptrB = parseQuaAudioPointer(packed[1]!.content!)
+    expect(ptrA.sampleRate).toBe(24_000)
+    expect(ptrA.channels).toBe(1)
+    expect(ptrA.totalSamples).toBe(12_000)
+    expect(ptrB.sampleRate).toBe(24_000)
+    expect(ptrB.channels).toBe(1)
+    expect(ptrB.totalSamples).toBe(12_000)
+    expect(packed[0]!.mediaMetadata).toMatchObject({ sampleRate: 24_000, channels: 1 })
+    const bankAsset = packed.find(a => a.name === QUA_AUDIO_SOLID_BANK_NAME)!
+    const decBankA = await decodeSolidBankTrack(bankAsset.content!, ptrA.trackKey)
+    expect(decBankA.sampleRate).toBe(24_000)
+    expect(decBankA.channels).toBe(1)
+    await unmountSolidBank(bankAsset.content!)
   })
 })

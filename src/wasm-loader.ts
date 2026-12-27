@@ -46,6 +46,30 @@ export interface QuaAudioWasmExports extends QuaAudioDecoderExports {
   qaa_encode_wav_bytes_with_level: (
     ...args: [...Parameters<QuaAudioWasmExports['qaa_encode_wav_bytes']>, level: number]
   ) => number
+  qaa_encode_wav_bytes_resampled: (
+    wavPtr: number,
+    wavLen: number,
+    mode: number,
+    targetRatio: number,
+    solidClusters: number,
+    level: number,
+    dstSampleRate: number,
+    dstChannels: number,
+  ) => number
+  qaa_resample_pcm_f32: (
+    pcmPtr: number,
+    sampleValuesLen: number,
+    srcChannels: number,
+    dstChannels: number,
+    srcSampleRate: number,
+    dstSampleRate: number,
+  ) => number
+  qaa_resample_wav_bytes: (
+    wavPtr: number,
+    wavLen: number,
+    dstSampleRate: number,
+    dstChannels: number,
+  ) => number
   qaa_build_solid_bank_from_wavs: (
     packedPtr: number,
     packedLen: number,
