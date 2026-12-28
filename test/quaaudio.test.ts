@@ -410,6 +410,15 @@ describe('@quajs/quaaudio cleanroom WASM codec & solid bank', () => {
     expect(wasm.qaa_last_f32_len()).toBe(0)
   })
 
+  it('cancels opposite center and surround samples when downmixing to stereo', async () => {
+    const { pcm } = await resamplePcm(Float32Array.of(0, 0, 1, -1, -1), {
+      sampleRate: 48_000,
+      channels: 5,
+      targetChannels: 2,
+    })
+    expect(Array.from(pcm)).toEqual([0, 0])
+  })
+
   it('resamples PCM, WAV, standalone .qaa, and solid .qaab banks with anti-aliasing and >96 dB passband SNR', async () => {
     // 1. 44.1 kHz -> 48 kHz passband accuracy & SNR
     const srcRate = 44_100

@@ -17,7 +17,7 @@
 //!   for zero cumulative phase drift across multi-hour tracks and per-phase tap-sum unity-DC
 //!   normalization.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::OnceLock;
 
 use crate::format::{QuaAudioError, SamplePrecision};
@@ -507,18 +507,19 @@ pub fn remix_interleaved_f32(
             let mut r = pcm[base + 1] as f64;
             let mut weight = 1.0f64;
             for c in 2..src_ch {
-                let v = pcm[base + c] as f64;
+                let sample = FRAC_1_SQRT_2 * pcm[base + c] as f64;
                 if c == 2 {
-                    // Center channel (-3 dB equal-power split)
-                    l += std::f64::consts::FRAC_1_SQRT_2 * v;
-                    r += std::f64::consts::FRAC_1_SQRT_2 * v;
-                    weight += std::f64::consts::FRAC_1_SQRT_2;
-                } else if c % 2 == 0 {
-                    l += 0.70710678 * v;
-                    weight += 0.35355339;
+                    // Center contributes to both channels, surrounds to one.
+                    l += sample;
+                    r += sample;
+                    weight += FRAC_1_SQRT_2;
                 } else {
-                    r += 0.70710678 * v;
-                    weight += 0.35355339;
+                    if c % 2 == 0 {
+                        l += sample;
+                    } else {
+                        r += sample;
+                    }
+                    weight += FRAC_1_SQRT_2 / 2.0;
                 }
             }
             out[f * 2] = (l / weight) as f32;
@@ -564,7 +565,10 @@ pub fn resample_interleaved_f32(
 
     // Always run the bandlimited sinc filter on `min(src_ch, dst_ch)` channels.
     let (work_interleaved, work_ch) = if dst_ch < src_ch {
-        (remix_interleaved_f32(pcm, src_channels, dst_channels)?, dst_ch)
+        (
+            remix_interleaved_f32(pcm, src_channels, dst_channels)?,
+            dst_ch,
+        )
     } else {
         (Vec::new(), src_ch)
     };
@@ -700,7 +704,11 @@ pub fn resample_wav_data(
                     .iter()
                     .map(|&bits| {
                         let v = f32::from_bits(bits as u32);
-                        if v.is_finite() { v } else { 0.0 }
+                        if v.is_finite() {
+                            v
+                        } else {
+                            0.0
+                        }
                     })
                     .collect(),
             )
@@ -720,7 +728,13 @@ pub fn resample_wav_data(
     let pcm_f32 = if wav.precision == SamplePrecision::Float32 {
         resampled_unclamped
             .iter()
-            .map(|&v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+            .map(|&v| {
+                if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .collect()
     } else {
         resampled_unclamped
@@ -847,7 +861,11 @@ mod tests {
         );
 
         let out_combined = resample_single_channel_f32(&combined, src_rate, dst_rate).unwrap();
-        let pass_db = measure_tone_db(&out_combined[margin..out_combined.len() - margin], dst_rate, 1_000.0);
+        let pass_db = measure_tone_db(
+            &out_combined[margin..out_combined.len() - margin],
+            dst_rate,
+            1_000.0,
+        );
         assert!(
             (pass_db - (-6.02)).abs() < 0.05,
             "1 kHz passband level altered during downsampling: {pass_db:.3} dB"
@@ -903,6 +921,12 @@ mod tests {
             max_diff < 2e-6,
             "polyphase and continuous table paths diverged: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn opposite_center_and_surround_samples_cancel_in_stereo() {
+        let stereo = remix_interleaved_f32(&[0.0, 0.0, 1.0, -1.0, -1.0], 5, 2).unwrap();
+        assert_eq!(stereo, [0.0, 0.0]);
     }
 
     #[test]
