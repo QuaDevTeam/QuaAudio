@@ -74,13 +74,13 @@ jobs:
       - name: Pack and publish
         if: inputs.mode != 'verify-oidc'
         env:
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ github.event_name == 'push' && 'publish' || inputs.mode }}
         run: |
           package="$(node -p 'require("./package.json").name')"
           version="$(node -p 'require("./package.json").version')"
           tarball="$(pnpm pack --json --pack-destination "$RUNNER_TEMP" | jq -er .filename)"
-          if [ "$MODE" = validate ]; then
-            npm pack "$tarball" --dry-run --json | jq -er --arg id "$package@$version" 'if .[0].id == $id then .[0].id else error("Unexpected tarball identity") end'
+          if [ "$MODE" != publish ]; then
+            npm pack "$tarball" --dry-run --json | jq -er --arg id "$package@$version" 'if map(.id) == [$id] then $id else error("Unexpected tarball identity") end'
             exit 0
           fi
           code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/$package/$version")"

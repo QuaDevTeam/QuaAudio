@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdk:
+    name: SDK, WASM and npm package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - uses: pnpm/action-setup@v6.0.7
+      - uses: actions/setup-node@v6.4.0
+        with:
+          node-version: 24.x
+          cache: pnpm
+      - name: Test checked-in SDK
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm audit --audit-level=high
+          pnpm typecheck
+          pnpm test
+      - name: Validate npm package tarball
+        run: |
+          package="$(node -p 'require("./package.json").name')"
+          version="$(node -p 'require("./package.json").version')"
+          tarball="$(pnpm pack --json --pack-destination "$RUNNER_TEMP" | jq -er .filename)"
+          npm pack "$tarball" --dry-run --json | jq -er --arg id "$package@$version" 'if map(.id) == [$id] then $id else error("Unexpected tarball identity") end'
+
+      - name: Test Rust crates
+        run: cargo test --locked --manifest-path native/Cargo.toml
+      - name: Check Rust targets with Clippy
+        run: cargo clippy --locked --manifest-path native/Cargo.toml --all-targets --message-format=short
+      - name: Rebuild WASM and test the generated SDK
+        run: |
+          pnpm run build:wasm
+          pnpm test
+
+  docs:
+    name: Docs site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+      - uses: pnpm/action-setup@v6.0.7
+      - uses: actions/setup-node@v6.4.0
+        with:
+          node-version: 24.x
+          cache: pnpm
+      - name: Install root and docs dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir docs install --frozen-lockfile
+          pnpm --dir docs audit --audit-level=high
+      - name: Check and build docs
+        run: |
+          pnpm --dir docs check
+          pnpm --dir docs build
+      - name: Check Workers Assets and exercise the local site
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+          DOCS_TEST_URL: http://127.0.0.1:4376
+        run: |
+          pnpm --dir docs exec wrangler deploy --dry-run --no-autoconfig
+          pnpm --dir docs exec playwright install --with-deps chromium webkit
+          pnpm --dir docs exec wrangler dev --ip 127.0.0.1 --port 4376 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 "$DOCS_TEST_URL" -o /dev/null || {
+            cat "$RUNNER_TEMP/wrangler.log"
+            exit 1
+          }
+          pnpm --dir docs test:smoke
+
+  rust-audit:
+    name: Audit Rust dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install pinned RustSec auditor
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Audit committed lockfiles
+        run: |
+          git ls-files -z -- Cargo.lock '**/Cargo.lock' | xargs -0 -n 1 cargo audit --file

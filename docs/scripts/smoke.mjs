@@ -253,8 +253,15 @@ try {
         return ['--sd-accent', '--sd-panel'].filter(token => search.getPropertyValue(token) !== nav.getPropertyValue(token));
       });
       assert.deepEqual(mismatchedColors, [], 'Search dialog uses the same palette as the navigation');
-      const href = await result.getAttribute('href');
-      assert.equal(new URL(href, origin).pathname.includes('/en/'), lang === 'zh');
+      const links = await searchDialog.getByRole('option').evaluateAll(options => options.map(option => option.getAttribute('href')));
+      assert.ok(links.length > 0);
+      for (const href of links) {
+        assert.ok(href, 'Search result must link to a page');
+        const target = new URL(href, origin);
+        assert.equal(target.origin, origin.origin);
+        // The translated index may link directly to /docs/en#section.
+        assert.equal(/^\/(?:docs\/)?en(?:\/|$)/.test(target.pathname), lang === 'zh', `Unexpected search locale for ${href}`);
+      }
       await result.click();
       await searchDialog.waitFor({ state: 'hidden' });
       await ctx.close();
