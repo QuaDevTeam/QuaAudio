@@ -12,6 +12,8 @@ Bit-exact lossless for 8–32-bit integer and float PCM, full-bandwidth binaural
 
 <p align="center"><a href="https://audio.quaengine.com/en/">Live demo</a> · <a href="https://audio.quaengine.com/docs/en/typescript/">TypeScript & WebAudio</a> · <a href="https://audio.quaengine.com/docs/en/rust/">Rust & streaming</a> · <a href="https://audio.quaengine.com/docs/en/quack/">Quack banks</a> · <a href="https://audio.quaengine.com/docs/en/api/">API Reference</a> · <a href="CLEANROOM.md">Cleanroom & IP</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
+Run `cargo add quaaudio` for the [Rust library](https://crates.io/crates/quaaudio), `cargo install quaaudio --locked` for the CLI or `pnpm add @quajs/quaaudio` for TypeScript.
+
 ## Encode and play in TypeScript & WebAudio
 
 ```ts

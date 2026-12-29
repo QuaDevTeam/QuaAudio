@@ -6,6 +6,9 @@ license = "Apache-2.0"
 authors = ["QuaDevTeam"]
 repository = "https://github.com/QuaDevTeam/QuaAudio"
 description = "Cleanroom high-compression spectral lossless & perceptual spatial VBR audio codec with solid bank bundling for QuaEngine"
+homepage = "https://audio.quaengine.com"
+keywords = ["audio", "codec", "lossless", "compression", "spatial-audio"]
+categories = ["multimedia::audio", "compression", "command-line-utilities"]
 
 [features]
 default = ["wasm-encoder"]

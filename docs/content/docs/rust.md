@@ -9,15 +9,11 @@ order: 2
 
 ## 添加依赖
 
-在项目的 `Cargo.toml` 中通过本地路径或 Git 引用 `native/`：
+将 [Rust 库](https://crates.io/crates/quaaudio) 加入项目。如需命令行工具，运行 `cargo install quaaudio --locked`。
 
 ```toml
 [dependencies]
-# 本地路径引用
-quaaudio = { path = "../QuaAudio/native" }
-
-# 或通过 Git 仓库引用
-# quaaudio = { git = "https://github.com/QuaDevTeam/QuaAudio.git" }
+quaaudio = "0.1"
 ```
 
 ## 编码与整轨解码

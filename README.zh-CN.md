@@ -12,6 +12,8 @@
 
 <p align="center"><a href="https://audio.quaengine.com/">在线示例</a> · <a href="https://audio.quaengine.com/docs/typescript/">TypeScript 与 WebAudio</a> · <a href="https://audio.quaengine.com/docs/rust/">Rust 与流式解码</a> · <a href="https://audio.quaengine.com/docs/quack/">Quack 固实包</a> · <a href="https://audio.quaengine.com/docs/api/">API 参考</a> · <a href="CLEANROOM.md">Cleanroom 说明</a> · <a href="README.md">English</a></p>
 
+用 `cargo add quaaudio` 安装 [Rust 库](https://crates.io/crates/quaaudio)，用 `cargo install quaaudio --locked` 安装命令行工具。TypeScript 项目用 `pnpm add @quajs/quaaudio`。
+
 ## 在 TypeScript 与 WebAudio 中编码与播放
 
 ```ts

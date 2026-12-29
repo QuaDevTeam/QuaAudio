@@ -6,7 +6,7 @@ image: "/brand/quaaudio.png"
 order: 1
 ---
 
-以下签名对应 `@quajs/quaaudio` `0.1.0`（要求 Node.js `>= 20.0.0`）。
+以下签名对应 `@quajs/quaaudio` `0.2.0`（要求 Node.js `>= 20.0.0`）。
 
 ## 核心入口（`@quajs/quaaudio`）
 

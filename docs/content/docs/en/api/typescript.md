@@ -6,7 +6,7 @@ image: "/brand/quaaudio.png"
 order: 1
 ---
 
-All signatures below correspond to `@quajs/quaaudio` `0.1.0` (`engines.node >= 20.0.0`).
+All signatures below correspond to `@quajs/quaaudio` `0.2.0` (`engines.node >= 20.0.0`).
 
 ## Root entry (`@quajs/quaaudio`)
 

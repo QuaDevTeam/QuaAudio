@@ -9,15 +9,11 @@ The `quaaudio` crate (located in `native/` with no third-party crate dependencie
 
 ## Adding the crate
 
-Depend on `native/` locally or via Git in your `Cargo.toml`:
+Add the [Rust library](https://crates.io/crates/quaaudio) to your project. For the command-line tools, run `cargo install quaaudio --locked`.
 
 ```toml
 [dependencies]
-# Local checkout path
-quaaudio = { path = "../QuaAudio/native" }
-
-# Or Git dependency
-# quaaudio = { git = "https://github.com/QuaDevTeam/QuaAudio.git" }
+quaaudio = "0.1"
 ```
 
 ## Encoding and full-track decoding
